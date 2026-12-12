@@ -1,0 +1,17 @@
+# Compiled binaries (always built locally via build.ps1 for zero-trust auditability)
+*.exe
+*.dll
+*.pdb
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime task handoff & state
+.gemini-task/
+*.bak
+*.log
+
+# Optional user-private skills (never committed to public repo)
+gemini-skills/

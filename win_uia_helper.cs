@@ -1,0 +1,1096 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using UIAutomationClient;
+
+/// <summary>
+/// GeminiDock-Win native UI Automation helper (zero focus-steal, zero mouse/keyboard/clipboard).
+/// Uses CUIAutomation8 (IUIAutomation2) with AutoSetFocus = 0 so Chromium/Electron Gemini.exe
+/// stays silently in background or Virtual Desktop 2 without activating or switching desktops.
+///
+/// Optimized single-process fast path:
+///   - Adaptive 30-50ms readiness polling (eliminates fixed sleep overhead)
+///   - Skips redundant "New chat" clicks when already on a clean blank Task page
+///   - Single-process `dispatch-watch` eliminates repeated .NET CLR cold-starts during polling
+///   - Extracts clean assistant reply after "Gemini 说" / "Gemini said"
+///
+/// Exit codes:
+///  0  : success
+///  2  : invalid arguments
+/// 11  : Gemini.exe window not found or minimized
+/// 12  : failed to confirm/switch to Task mode
+/// 14  : failed to locate input editor or submit prompt
+/// 16  : generation stopped before DONE appeared
+/// 18  : active generation/task in progress (stop button visible)
+/// 124 : timeout
+/// </summary>
+class GeminiUiaHelper
+{
+    private const int DWMWA_CLOAKED = 14;
+    private const int ERR_ARGS = 2;
+    private const int ERR_NO_WINDOW = 11;
+    private const int ERR_TASK_MODE = 12;
+    private const int ERR_INPUT_SUBMIT = 14;
+    private const int ERR_STALLED = 16;
+    private const int ERR_BUSY = 18;
+    private const int ERR_TIMEOUT = 124;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
+    private static readonly string[] TaskBtnNames = { "任务", "Task", "Tasks" };
+    private static readonly string[] ChatBtnNames = { "对话", "Chat" };
+    private static readonly string[] NewChatNames = { "发起新对话", "New chat", "发起新任务", "New task" };
+    private static readonly string[] SendBtnNames = { "发送", "Send", "Submit", "提交" };
+    private static readonly string[] StopBtnNames = { "停止", "停止回答", "停止生成", "Stop", "Stop response", "Stop generating" };
+    private static readonly string[] TaskPlaceholders = { "描述任务", "Describe a task", "Describe your task" };
+    private static readonly string[] BlankPlaceholders = { "描述任务", "Describe a task", "Describe your task", "问问 Gemini", "Ask Gemini" };
+    private static readonly string[] ReplyMarkers = { "Gemini 说", "Gemini said" };
+
+    static int Main(string[] args)
+    {
+        Console.OutputEncoding = Encoding.UTF8;
+        if (args.Length == 0)
+        {
+            WriteJsonError(ERR_ARGS, "Missing subcommand. Expected: check | ensure-task-mode | new-chat | list-chats | select-chat | dispatch | dispatch-watch | poll-state | dump");
+            return ERR_ARGS;
+        }
+
+        string cmd = args[0].ToLowerInvariant();
+        var opts = ParseOptions(args, 1);
+
+        try
+        {
+            switch (cmd)
+            {
+                case "check":
+                    return CmdCheck();
+                case "ensure-task-mode":
+                    return CmdEnsureTaskMode();
+                case "new-chat":
+                    return CmdNewChat(GetBool(opts, "require-task-mode", true));
+                case "list-chats":
+                    return CmdListChats();
+                case "select-chat":
+                    return CmdSelectChat(GetStr(opts, "title", ""));
+                case "dispatch":
+                    return CmdDispatch(
+                        GetStr(opts, "prompt-file", ""),
+                        GetBool(opts, "new-chat", true),
+                        GetBool(opts, "require-task-mode", true),
+                        GetBool(opts, "dry-run", false)
+                    );
+                case "dispatch-watch":
+                    return CmdDispatchWatch(
+                        GetStr(opts, "prompt-file", ""),
+                        GetStr(opts, "mode", "file"),
+                        GetStr(opts, "result-file", ""),
+                        GetBool(opts, "new-chat", true),
+                        GetBool(opts, "require-task-mode", true),
+                        GetDouble(opts, "timeout-sec", 900.0),
+                        GetInt(opts, "poll-ms", 180)
+                    );
+                case "poll-state":
+                    return CmdPollState();
+                case "dump":
+                    return CmdDump();
+                default:
+                    WriteJsonError(ERR_ARGS, "Unknown subcommand: " + cmd);
+                    return ERR_ARGS;
+            }
+        }
+        catch (Exception ex)
+        {
+            WriteJsonError(1, ex.GetType().Name + ": " + ex.Message);
+            return 1;
+        }
+    }
+
+    private static IUIAutomation2 CreateUiaNoFocus()
+    {
+        IUIAutomation2 uia = new CUIAutomation8();
+        // Prevent UIA from calling SetFocus() and pulling Gemini.exe across desktops or over active windows.
+        uia.AutoSetFocus = 0;
+        return uia;
+    }
+
+    private static bool TryFindGeminiWindow(out IntPtr hwnd, out int pid, out bool minimized, out int cloaked)
+    {
+        hwnd = IntPtr.Zero;
+        pid = 0;
+        minimized = false;
+        cloaked = 0;
+
+        foreach (var p in Process.GetProcessesByName("Gemini"))
+        {
+            if (p.MainWindowHandle != IntPtr.Zero)
+            {
+                hwnd = p.MainWindowHandle;
+                pid = p.Id;
+                minimized = IsIconic(hwnd);
+                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, 4);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static IUIAutomationElement GetRoot(IUIAutomation2 uia, IntPtr hwnd)
+    {
+        var root = uia.ElementFromHandle(hwnd);
+        var condBtn = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var btns = root.FindAll(TreeScope.TreeScope_Descendants, condBtn);
+        if (btns == null || btns.Length <= 5)
+        {
+            Thread.Sleep(150);
+        }
+        return root;
+    }
+
+    private static IUIAutomationElement FindEditor(IUIAutomation2 uia, IUIAutomationElement root)
+    {
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_EditControlTypeId);
+        var edits = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (edits == null) return null;
+        for (int i = 0; i < edits.Length; i++)
+        {
+            var el = edits.GetElement(i);
+            string cls = SafeClass(el);
+            string name = SafeName(el);
+            if (cls.IndexOf("ql-editor", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("Gemini", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("提示", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("prompt", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return el;
+            }
+        }
+        return null;
+    }
+
+    private static IUIAutomationElement FindButtonByNames(IUIAutomation2 uia, IUIAutomationElement root, string[] names, bool substringMatch)
+    {
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var btns = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (btns == null) return null;
+        for (int i = 0; i < btns.Length; i++)
+        {
+            var el = btns.GetElement(i);
+            string nm = SafeName(el).Trim();
+            foreach (var target in names)
+            {
+                if (!substringMatch && string.Equals(nm, target, StringComparison.OrdinalIgnoreCase))
+                    return el;
+                if (substringMatch && nm.IndexOf(target, StringComparison.OrdinalIgnoreCase) >= 0)
+                    return el;
+            }
+        }
+        return null;
+    }
+
+    private static IUIAutomationElement FindHyperlinkOrButtonByNames(IUIAutomation2 uia, IUIAutomationElement root, string[] names)
+    {
+        var c1 = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
+        var c2 = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var cond = uia.CreateOrCondition(c1, c2);
+        var els = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (els == null) return null;
+        for (int i = 0; i < els.Length; i++)
+        {
+            var el = els.GetElement(i);
+            string nm = SafeName(el).Trim();
+            foreach (var target in names)
+            {
+                if (string.Equals(nm, target, StringComparison.OrdinalIgnoreCase))
+                    return el;
+            }
+        }
+        return null;
+    }
+
+    private static string ReadEditorValue(IUIAutomationElement edit)
+    {
+        if (edit == null) return "";
+        try
+        {
+            var obj = edit.GetCurrentPattern(UIA_PatternIds.UIA_ValuePatternId);
+            if (obj == null) return "";
+            var vp = (IUIAutomationValuePattern)obj;
+            return (vp.CurrentValue ?? "").Trim();
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    private static string GetToggleState(IUIAutomationElement btn)
+    {
+        if (btn == null) return "missing";
+        try
+        {
+            var obj = btn.GetCurrentPattern(UIA_PatternIds.UIA_TogglePatternId);
+            if (obj == null) return "no_toggle";
+            var tp = (IUIAutomationTogglePattern)obj;
+            switch (tp.CurrentToggleState)
+            {
+                case ToggleState.ToggleState_On: return "on";
+                case ToggleState.ToggleState_Off: return "off";
+                default: return "indeterminate";
+            }
+        }
+        catch
+        {
+            return "error";
+        }
+    }
+
+    private static bool IsTaskPlaceholder(string text)
+    {
+        foreach (var p in TaskPlaceholders)
+        {
+            if (text.IndexOf(p, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    private static bool IsBlankPlaceholder(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return true;
+        foreach (var p in BlankPlaceholders)
+        {
+            if (text.IndexOf(p, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    private static bool IsCleanBlankLandingPage(IUIAutomation2 uia, IUIAutomationElement root)
+    {
+        // On a fresh blank landing page, the Chat/Task segmented toggle buttons are visible AND editor is blank.
+        var taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+        if (taskBtn == null) return false;
+        var ed = FindEditor(uia, root);
+        if (ed == null) return false;
+        return IsBlankPlaceholder(ReadEditorValue(ed));
+    }
+
+    private static bool EnsureTaskModeInternal(IUIAutomation2 uia, IUIAutomationElement root, out string detail)
+    {
+        var taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+        if (taskBtn == null)
+        {
+            var edCheck = FindEditor(uia, root);
+            string ph = ReadEditorValue(edCheck);
+            if (IsTaskPlaceholder(ph))
+            {
+                detail = "already_in_task_thread";
+                return true;
+            }
+            detail = "task_button_not_found";
+            return false;
+        }
+
+        string st = GetToggleState(taskBtn);
+        if (st == "on")
+        {
+            detail = "already_on";
+            return true;
+        }
+
+        try
+        {
+            var tp = (IUIAutomationTogglePattern)taskBtn.GetCurrentPattern(UIA_PatternIds.UIA_TogglePatternId);
+            tp.Toggle();
+        }
+        catch (Exception ex)
+        {
+            detail = "toggle_failed:" + ex.Message;
+            return false;
+        }
+
+        for (int attempt = 0; attempt < 30; attempt++)
+        {
+            Thread.Sleep(50);
+            var refreshedBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+            string nowSt = GetToggleState(refreshedBtn);
+            var ed = FindEditor(uia, root);
+            string val = ReadEditorValue(ed);
+            if (nowSt == "on" && (IsTaskPlaceholder(val) || val.Length == 0 || attempt >= 6))
+            {
+                detail = "switched_to_on";
+                return true;
+            }
+        }
+
+        detail = "toggle_verify_timeout";
+        return false;
+    }
+
+    private static string ExtractAllVisibleText(IUIAutomation2 uia, IUIAutomationElement root, int maxChars)
+    {
+        var condText = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_TextControlTypeId);
+        var texts = root.FindAll(TreeScope.TreeScope_Descendants, condText);
+        if (texts == null) return "";
+        var chunks = new List<string>(texts.Length);
+        int totalChars = 0;
+        for (int i = 0; i < texts.Length && totalChars < maxChars; i++)
+        {
+            string t = SafeName(texts.GetElement(i)).Trim();
+            if (t.Length > 0)
+            {
+                chunks.Add(t);
+                totalChars += t.Length + 1;
+            }
+        }
+        return string.Join("\n", chunks.ToArray());
+    }
+
+    private static string ExtractLatestAssistantReply(string fullText)
+    {
+        if (string.IsNullOrEmpty(fullText)) return "";
+        int bestIdx = -1;
+        int markerLen = 0;
+        foreach (var marker in ReplyMarkers)
+        {
+            int idx = fullText.LastIndexOf(marker, StringComparison.Ordinal);
+            if (idx > bestIdx)
+            {
+                bestIdx = idx;
+                markerLen = marker.Length;
+            }
+        }
+        if (bestIdx < 0) return "";
+        string reply = fullText.Substring(bestIdx + markerLen).Trim();
+        // Trim common trailing footer disclaimers added below the response.
+        string[] footers = { "\n描述任务", "\n问问 Gemini", "\nGemini 是一款 AI 工具", "\nGemini can make mistakes" };
+        foreach (var f in footers)
+        {
+            int fi = reply.IndexOf(f, StringComparison.Ordinal);
+            if (fi > 0) reply = reply.Substring(0, fi).Trim();
+        }
+        return reply;
+    }
+
+    private static bool TextEndsWithDone(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+        for (int i = lines.Length - 1; i >= 0; i--)
+        {
+            string ln = lines[i].Trim();
+            if (ln.Length == 0) continue;
+            return string.Equals(ln, "DONE", StringComparison.Ordinal);
+        }
+        return false;
+    }
+
+    private static bool FileEndsWithDone(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        try
+        {
+            return TextEndsWithDone(File.ReadAllText(path, Encoding.UTF8));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static int SubmitPromptInternal(
+        IUIAutomation2 uia,
+        IUIAutomationElement root,
+        IntPtr hwnd,
+        string prompt,
+        bool newChat,
+        bool requireTaskMode,
+        bool dryRun,
+        out int readbackLen,
+        out bool fgUnchanged,
+        out int cloakedAfter,
+        out string errMsg)
+    {
+        readbackLen = 0;
+        fgUnchanged = true;
+        cloakedAfter = 0;
+        errMsg = "";
+
+        IntPtr fgBefore = GetForegroundWindow();
+
+        if (newChat && !IsCleanBlankLandingPage(uia, root))
+        {
+            var newChatEl = FindHyperlinkOrButtonByNames(uia, root, NewChatNames);
+            if (newChatEl != null)
+            {
+                var invNew = (IUIAutomationInvokePattern)newChatEl.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+                invNew.Invoke();
+                // Fast adaptive wait (50ms polling) until editor is ready instead of fixed 650ms sleep.
+                for (int i = 0; i < 30; i++)
+                {
+                    Thread.Sleep(50);
+                    if (FindEditor(uia, root) != null && FindButtonByNames(uia, root, TaskBtnNames, false) != null)
+                        break;
+                }
+            }
+        }
+
+        if (requireTaskMode)
+        {
+            string taskDetail;
+            if (!EnsureTaskModeInternal(uia, root, out taskDetail))
+            {
+                errMsg = "Hard gate blocked dispatch: not in Task mode (" + taskDetail + ")";
+                return ERR_TASK_MODE;
+            }
+        }
+
+        var busyStop = FindButtonByNames(uia, root, StopBtnNames, true);
+        if (busyStop != null)
+        {
+            errMsg = "Current conversation has an active Stop button; refusing to interrupt.";
+            return ERR_BUSY;
+        }
+
+        var edit = FindEditor(uia, root);
+        if (edit == null)
+        {
+            errMsg = "Input editor (ql-editor) not found.";
+            return ERR_INPUT_SUBMIT;
+        }
+
+        var vp = (IUIAutomationValuePattern)edit.GetCurrentPattern(UIA_PatternIds.UIA_ValuePatternId);
+        vp.SetValue(prompt);
+
+        IUIAutomationElement sendBtn = null;
+        for (int i = 0; i < 40; i++)
+        {
+            Thread.Sleep(30);
+            sendBtn = FindButtonByNames(uia, root, SendBtnNames, false);
+            if (sendBtn != null && sendBtn.CurrentIsEnabled != 0)
+                break;
+        }
+
+        if (sendBtn == null || sendBtn.CurrentIsEnabled == 0)
+        {
+            vp.SetValue("");
+            errMsg = "Send button did not enable after ValuePattern.SetValue.";
+            return ERR_INPUT_SUBMIT;
+        }
+
+        if (dryRun)
+        {
+            readbackLen = ReadEditorValue(edit).Length;
+            vp.SetValue("");
+            Thread.Sleep(80);
+            fgUnchanged = (GetForegroundWindow() == fgBefore);
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloakedAfter, 4);
+            return 0;
+        }
+
+        var invSend = (IUIAutomationInvokePattern)sendBtn.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+        invSend.Invoke();
+
+        bool submitted = false;
+        for (int i = 0; i < 60; i++)
+        {
+            Thread.Sleep(40);
+            var stopNow = FindButtonByNames(uia, root, StopBtnNames, true);
+            string curText = ReadEditorValue(edit);
+            if (stopNow != null || curText.Length < Math.Min(12, prompt.Length) || IsBlankPlaceholder(curText))
+            {
+                submitted = true;
+                break;
+            }
+        }
+
+        fgUnchanged = (GetForegroundWindow() == fgBefore);
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloakedAfter, 4);
+
+        if (!submitted)
+        {
+            errMsg = "Submit click did not clear editor or trigger generation.";
+            return ERR_INPUT_SUBMIT;
+        }
+        return 0;
+    }
+
+    private static int CmdCheck()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked))
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe window not found. Please launch Gemini desktop app.");
+            return ERR_NO_WINDOW;
+        }
+
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var edit = FindEditor(uia, root);
+        var taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+        var chatBtn = FindButtonByNames(uia, root, ChatBtnNames, false);
+        var stopBtn = FindButtonByNames(uia, root, StopBtnNames, true);
+        var sendBtn = FindButtonByNames(uia, root, SendBtnNames, false);
+
+        string taskState = GetToggleState(taskBtn);
+        string chatState = GetToggleState(chatBtn);
+        string editorVal = ReadEditorValue(edit);
+        bool isTaskMode = taskState == "on" || IsTaskPlaceholder(editorVal);
+
+        var sb = new StringBuilder();
+        sb.Append("{");
+        sb.Append("\"ok\":true,");
+        sb.AppendFormat("\"pid\":{0},", pid);
+        sb.AppendFormat("\"hwnd\":{0},", hwnd.ToInt64());
+        sb.AppendFormat("\"minimized\":{0},", minimized ? "true" : "false");
+        sb.AppendFormat("\"cloaked\":{0},", cloaked);
+        sb.AppendFormat("\"in_other_virtual_desktop\":{0},", (cloaked == 2) ? "true" : "false");
+        sb.AppendFormat("\"editor_found\":{0},", (edit != null) ? "true" : "false");
+        sb.AppendFormat("\"editor_placeholder\":{0},", JsonStr(Truncate(editorVal, 80)));
+        sb.AppendFormat("\"task_button_state\":{0},", JsonStr(taskState));
+        sb.AppendFormat("\"chat_button_state\":{0},", JsonStr(chatState));
+        sb.AppendFormat("\"is_task_mode\":{0},", isTaskMode ? "true" : "false");
+        sb.AppendFormat("\"busy\":{0},", (stopBtn != null) ? "true" : "false");
+        sb.AppendFormat("\"send_button_ready\":{0}", (sendBtn != null && sendBtn.CurrentIsEnabled != 0) ? "true" : "false");
+        sb.Append("}");
+        Console.WriteLine(sb.ToString());
+        return minimized ? ERR_NO_WINDOW : 0;
+    }
+
+    private static int CmdEnsureTaskMode()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, minimized ? "Gemini.exe is minimized; restore it (can remain in Virtual Desktop 2)." : "Gemini.exe window not found.");
+            return ERR_NO_WINDOW;
+        }
+
+        IntPtr fgBefore = GetForegroundWindow();
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        string detail;
+        bool ok = EnsureTaskModeInternal(uia, root, out detail);
+        IntPtr fgAfter = GetForegroundWindow();
+
+        if (!ok)
+        {
+            WriteJsonError(ERR_TASK_MODE, "Failed to switch to Task mode: " + detail);
+            return ERR_TASK_MODE;
+        }
+
+        Console.WriteLine("{\"ok\":true,\"detail\":" + JsonStr(detail) + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
+        return 0;
+    }
+
+    private static int CmdNewChat(bool requireTaskMode)
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, minimized ? "Gemini.exe is minimized." : "Gemini.exe not found.");
+            return ERR_NO_WINDOW;
+        }
+
+        IntPtr fgBefore = GetForegroundWindow();
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var newChat = FindHyperlinkOrButtonByNames(uia, root, NewChatNames);
+        if (newChat == null)
+        {
+            WriteJsonError(ERR_TASK_MODE, "New chat button not found in sidebar.");
+            return ERR_TASK_MODE;
+        }
+
+        var inv = (IUIAutomationInvokePattern)newChat.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+        inv.Invoke();
+        for (int i = 0; i < 30; i++)
+        {
+            Thread.Sleep(50);
+            if (FindEditor(uia, root) != null) break;
+        }
+
+        string taskDetail = "skipped";
+        if (requireTaskMode)
+        {
+            if (!EnsureTaskModeInternal(uia, root, out taskDetail))
+            {
+                WriteJsonError(ERR_TASK_MODE, "Opened new chat but failed to confirm Task mode: " + taskDetail);
+                return ERR_TASK_MODE;
+            }
+        }
+
+        IntPtr fgAfter = GetForegroundWindow();
+        Console.WriteLine("{\"ok\":true,\"task_mode\":" + JsonStr(taskDetail) + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
+        return 0;
+    }
+
+    private static int CmdListChats()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
+            return ERR_NO_WINDOW;
+        }
+
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
+        var links = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        var chats = new List<string>();
+        var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "发起新对话", "New chat", "库", "Library", "已安排", "Scheduled", "自定义", "Customize",
+            "新建笔记本", "New notebook", "Gemini – 发起新对话"
+        };
+
+        if (links != null)
+        {
+            for (int i = 0; i < links.Length; i++)
+            {
+                var el = links.GetElement(i);
+                string nm = SafeName(el).Trim();
+                if (string.IsNullOrEmpty(nm) || skip.Contains(nm) || nm.StartsWith("Google 账号", StringComparison.OrdinalIgnoreCase) || nm.StartsWith("Google Account", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                chats.Add(nm);
+            }
+        }
+
+        var sb = new StringBuilder();
+        sb.Append("{\"ok\":true,\"chats\":[");
+        for (int i = 0; i < chats.Count; i++)
+        {
+            if (i > 0) sb.Append(",");
+            sb.Append(JsonStr(chats[i]));
+        }
+        sb.Append("]}");
+        Console.WriteLine(sb.ToString());
+        return 0;
+    }
+
+    private static int CmdSelectChat(string titleSubstr)
+    {
+        if (string.IsNullOrWhiteSpace(titleSubstr))
+        {
+            WriteJsonError(ERR_ARGS, "Missing --title");
+            return ERR_ARGS;
+        }
+
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
+            return ERR_NO_WINDOW;
+        }
+
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
+        var links = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (links != null)
+        {
+            for (int i = 0; i < links.Length; i++)
+            {
+                var el = links.GetElement(i);
+                string nm = SafeName(el).Trim();
+                if (nm.IndexOf(titleSubstr, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    var inv = (IUIAutomationInvokePattern)el.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+                    inv.Invoke();
+                    Thread.Sleep(250);
+                    Console.WriteLine("{\"ok\":true,\"selected\":" + JsonStr(nm) + "}");
+                    return 0;
+                }
+            }
+        }
+
+        WriteJsonError(ERR_INPUT_SUBMIT, "Chat not found matching: " + titleSubstr);
+        return ERR_INPUT_SUBMIT;
+    }
+
+    private static int CmdDispatch(string promptFile, bool newChat, bool requireTaskMode, bool dryRun)
+    {
+        if (string.IsNullOrWhiteSpace(promptFile) || !File.Exists(promptFile))
+        {
+            WriteJsonError(ERR_ARGS, "Prompt file not found: " + promptFile);
+            return ERR_ARGS;
+        }
+
+        string prompt = File.ReadAllText(promptFile, Encoding.UTF8).Trim();
+        if (string.IsNullOrEmpty(prompt))
+        {
+            WriteJsonError(ERR_ARGS, "Prompt file is empty.");
+            return ERR_ARGS;
+        }
+
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, minimized ? "Gemini.exe is minimized; restore it (can remain in Virtual Desktop 2)." : "Gemini.exe window not found.");
+            return ERR_NO_WINDOW;
+        }
+
+        var sw = Stopwatch.StartNew();
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        int readbackLen; bool fgUnchanged; int cloakedAfter; string errMsg;
+        int rc = SubmitPromptInternal(uia, root, hwnd, prompt, newChat, requireTaskMode, dryRun, out readbackLen, out fgUnchanged, out cloakedAfter, out errMsg);
+        sw.Stop();
+        if (rc != 0)
+        {
+            WriteJsonError(rc, errMsg);
+            return rc;
+        }
+
+        if (dryRun)
+        {
+            Console.WriteLine(
+                "{\"ok\":true,\"dry_run\":true,\"readback_len\":" + readbackLen +
+                ",\"send_button_ready\":true,\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
+                ",\"cloaked_after\":" + cloakedAfter + ",\"dispatch_ms\":" + sw.ElapsedMilliseconds + "}"
+            );
+            return 0;
+        }
+
+        Console.WriteLine(
+            "{\"ok\":true,\"submitted\":true,\"prompt_chars\":" + prompt.Length +
+            ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
+            ",\"cloaked_after\":" + cloakedAfter + ",\"dispatch_ms\":" + sw.ElapsedMilliseconds + "}"
+        );
+        return 0;
+    }
+
+    /// <summary>
+    /// High-speed single-process dispatch + watch:
+    /// Avoids repeated .NET CLR cold-starts and 4-second polling sleeps.
+    /// Returns within ~150-200ms of DONE appearing in result.md or assistant reply.
+    /// </summary>
+    private static int CmdDispatchWatch(
+        string promptFile,
+        string mode,
+        string resultFile,
+        bool newChat,
+        bool requireTaskMode,
+        double timeoutSec,
+        int pollMs)
+    {
+        if (string.IsNullOrWhiteSpace(promptFile) || !File.Exists(promptFile))
+        {
+            WriteJsonError(ERR_ARGS, "Prompt file not found: " + promptFile);
+            return ERR_ARGS;
+        }
+
+        string prompt = File.ReadAllText(promptFile, Encoding.UTF8).Trim();
+        if (string.IsNullOrEmpty(prompt))
+        {
+            WriteJsonError(ERR_ARGS, "Prompt file is empty.");
+            return ERR_ARGS;
+        }
+
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, minimized ? "Gemini.exe is minimized; restore it (can remain in Virtual Desktop 2)." : "Gemini.exe window not found.");
+            return ERR_NO_WINDOW;
+        }
+
+        var totalSw = Stopwatch.StartNew();
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+
+        // Snapshot previous reply before sending so we detect genuinely new output.
+        string prevReply = "";
+        if (!newChat && mode == "ui")
+        {
+            prevReply = ExtractLatestAssistantReply(ExtractAllVisibleText(uia, root, 16000));
+        }
+
+        int readbackLen; bool fgUnchanged; int cloakedAfter; string errMsg;
+        int rc = SubmitPromptInternal(uia, root, hwnd, prompt, newChat, requireTaskMode, false, out readbackLen, out fgUnchanged, out cloakedAfter, out errMsg);
+        long dispatchMs = totalSw.ElapsedMilliseconds;
+        if (rc != 0)
+        {
+            WriteJsonError(rc, errMsg);
+            return rc;
+        }
+
+        int stepMs = Math.Max(80, Math.Min(pollMs, 1000));
+        long deadlineMs = (long)(Math.Max(10.0, timeoutSec) * 1000.0);
+        bool sawBusy = false;
+        int idleAfterReply = 0;
+        long lastUiCheckMs = 0;
+        string lastReply = "";
+
+        while (totalSw.ElapsedMilliseconds < deadlineMs)
+        {
+            if (mode == "file")
+            {
+                // Ultra-fast filesystem check (~0.1ms, zero UIA overhead).
+                if (FileEndsWithDone(resultFile))
+                {
+                    string content = File.ReadAllText(resultFile, Encoding.UTF8);
+                    Console.WriteLine(
+                        "{\"ok\":true,\"mode\":\"file\",\"dispatch_ms\":" + dispatchMs +
+                        ",\"total_ms\":" + totalSw.ElapsedMilliseconds +
+                        ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
+                        ",\"cloaked_after\":" + cloakedAfter +
+                        ",\"result\":" + JsonStr(content) + "}"
+                    );
+                    return 0;
+                }
+
+                // Periodically check UI stop button every 2.5s only to detect premature stall.
+                if (totalSw.ElapsedMilliseconds - lastUiCheckMs >= 2500)
+                {
+                    lastUiCheckMs = totalSw.ElapsedMilliseconds;
+                    bool busyNow = FindButtonByNames(uia, root, StopBtnNames, true) != null;
+                    if (busyNow)
+                    {
+                        sawBusy = true;
+                        idleAfterReply = 0;
+                    }
+                    else if (sawBusy || totalSw.ElapsedMilliseconds - dispatchMs > 8000)
+                    {
+                        idleAfterReply++;
+                        if (idleAfterReply >= 2)
+                        {
+                            // Final check on file before declaring stalled.
+                            if (FileEndsWithDone(resultFile)) continue;
+                            WriteJsonError(ERR_STALLED, "Generation stopped before DONE appeared in result.md");
+                            return ERR_STALLED;
+                        }
+                    }
+                }
+                Thread.Sleep(stepMs);
+                continue;
+            }
+
+            // UI mode: fast loop checking stop_button and clean assistant reply.
+            bool busy = FindButtonByNames(uia, root, StopBtnNames, true) != null;
+            if (busy)
+            {
+                sawBusy = true;
+                idleAfterReply = 0;
+                Thread.Sleep(stepMs);
+                continue;
+            }
+
+            // Not busy: inspect latest assistant reply.
+            string fullText = ExtractAllVisibleText(uia, root, 16000);
+            string reply = ExtractLatestAssistantReply(fullText);
+            bool hasNewReply = !string.IsNullOrEmpty(reply) && !string.Equals(reply, prevReply, StringComparison.Ordinal);
+
+            if (hasNewReply && TextEndsWithDone(reply))
+            {
+                // Instant return the moment DONE lands and stop button is gone!
+                Console.WriteLine(
+                    "{\"ok\":true,\"mode\":\"ui\",\"dispatch_ms\":" + dispatchMs +
+                    ",\"total_ms\":" + totalSw.ElapsedMilliseconds +
+                    ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
+                    ",\"cloaked_after\":" + cloakedAfter +
+                    ",\"result\":" + JsonStr(reply) + "}"
+                );
+                return 0;
+            }
+
+            if (hasNewReply && (sawBusy || totalSw.ElapsedMilliseconds - dispatchMs > 2500))
+            {
+                if (string.Equals(reply, lastReply, StringComparison.Ordinal))
+                {
+                    idleAfterReply++;
+                    // Reply unchanged for 2 consecutive non-busy polls (~360ms) -> completed.
+                    if (idleAfterReply >= 2)
+                    {
+                        Console.WriteLine(
+                            "{\"ok\":true,\"mode\":\"ui\",\"dispatch_ms\":" + dispatchMs +
+                            ",\"total_ms\":" + totalSw.ElapsedMilliseconds +
+                            ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
+                            ",\"cloaked_after\":" + cloakedAfter +
+                            ",\"result\":" + JsonStr(reply) + "}"
+                        );
+                        return 0;
+                    }
+                }
+                else
+                {
+                    lastReply = reply;
+                    idleAfterReply = 0;
+                }
+            }
+
+            Thread.Sleep(stepMs);
+        }
+
+        WriteJsonError(ERR_TIMEOUT, "Timed out waiting for completion after " + timeoutSec + "s");
+        return ERR_TIMEOUT;
+    }
+
+    private static int CmdPollState()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
+            return ERR_NO_WINDOW;
+        }
+
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var stopBtn = FindButtonByNames(uia, root, StopBtnNames, true);
+        string joined = ExtractAllVisibleText(uia, root, 16000);
+        string reply = ExtractLatestAssistantReply(joined);
+        bool hasConfirmCard =
+            joined.IndexOf("要运行吗", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            joined.IndexOf("Do you want to run", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            joined.IndexOf("Allow once", StringComparison.OrdinalIgnoreCase) >= 0;
+
+        Console.WriteLine(
+            "{\"ok\":true,\"busy\":" + (stopBtn != null ? "true" : "false") +
+            ",\"has_confirm_card\":" + (hasConfirmCard ? "true" : "false") +
+            ",\"text_length\":" + joined.Length +
+            ",\"reply\":" + JsonStr(reply) +
+            ",\"text_tail\":" + JsonStr(joined.Length > 4000 ? joined.Substring(joined.Length - 4000) : joined) + "}"
+        );
+        return 0;
+    }
+
+    private static int CmdDump()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked))
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe window not found.");
+            return ERR_NO_WINDOW;
+        }
+
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var condBtn = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var btns = root.FindAll(TreeScope.TreeScope_Descendants, condBtn);
+
+        var sb = new StringBuilder();
+        sb.Append("{\"ok\":true,\"buttons\":[");
+        if (btns != null)
+        {
+            for (int i = 0; i < btns.Length && i < 60; i++)
+            {
+                var b = btns.GetElement(i);
+                if (i > 0) sb.Append(",");
+                sb.Append("{\"name\":").Append(JsonStr(SafeName(b)))
+                  .Append(",\"enabled\":").Append(b.CurrentIsEnabled != 0 ? "true" : "false")
+                  .Append(",\"toggle\":").Append(JsonStr(GetToggleState(b)))
+                  .Append("}");
+            }
+        }
+        sb.Append("]}");
+        Console.WriteLine(sb.ToString());
+        return 0;
+    }
+
+    private static string SafeName(IUIAutomationElement el)
+    {
+        try { return el.CurrentName ?? ""; } catch { return ""; }
+    }
+
+    private static string SafeClass(IUIAutomationElement el)
+    {
+        try { return el.CurrentClassName ?? ""; } catch { return ""; }
+    }
+
+    private static string Truncate(string s, int max)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.Length > max ? s.Substring(0, max) : s;
+    }
+
+    private static Dictionary<string, string> ParseOptions(string[] args, int start)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = start; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (!a.StartsWith("--")) continue;
+            string key = a.Substring(2);
+            if (key.StartsWith("no-", StringComparison.OrdinalIgnoreCase))
+            {
+                map[key.Substring(3)] = "false";
+                continue;
+            }
+            if (i + 1 < args.Length && !args[i + 1].StartsWith("--"))
+            {
+                map[key] = args[++i];
+            }
+            else
+            {
+                map[key] = "true";
+            }
+        }
+        return map;
+    }
+
+    private static string GetStr(Dictionary<string, string> opts, string key, string def)
+    {
+        string v;
+        return opts.TryGetValue(key, out v) ? v : def;
+    }
+
+    private static bool GetBool(Dictionary<string, string> opts, string key, bool def)
+    {
+        string v;
+        if (!opts.TryGetValue(key, out v)) return def;
+        return v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1";
+    }
+
+    private static double GetDouble(Dictionary<string, string> opts, string key, double def)
+    {
+        string v; double d;
+        return (opts.TryGetValue(key, out v) && double.TryParse(v, out d)) ? d : def;
+    }
+
+    private static int GetInt(Dictionary<string, string> opts, string key, int def)
+    {
+        string v; int n;
+        return (opts.TryGetValue(key, out v) && int.TryParse(v, out n)) ? n : def;
+    }
+
+    private static void WriteJsonError(int code, string message)
+    {
+        Console.WriteLine("{\"ok\":false,\"code\":" + code + ",\"error\":" + JsonStr(message) + "}");
+    }
+
+    private static string JsonStr(string s)
+    {
+        if (s == null) return "\"\"";
+        var sb = new StringBuilder(s.Length + 8);
+        sb.Append('"');
+        foreach (char c in s)
+        {
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20 || c > 0x7e) sb.AppendFormat("\\u{0:x4}", (int)c);
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+}
