@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,9 @@ DEFAULT_STATE_DIR = Path(
 STILL_ACTIVE = 259
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
+WAIT_OBJECT_0 = 0x00000000
+WAIT_ABANDONED = 0x00000080
+WAIT_TIMEOUT = 0x00000102
 ERR_NEEDS_APPROVAL = 19
 ERR_SAFETY_BLOCK = 20
 
@@ -401,16 +405,84 @@ def terminate_pid(pid: int) -> bool:
 
 
 class FileLock:
-    """Atomic Windows-native file lock with live-PID stale lock recovery."""
+    """Atomic Windows-native kernel mutex + metadata lock file with live-PID recovery."""
 
     def __init__(self, lock_path: Path, timeout_sec: float = 30.0, stale_sec: float = 180.0) -> None:
         self.lock_path = lock_path
         self.timeout_sec = timeout_sec
         self.stale_sec = stale_sec
         self._acquired = False
+        self._mutex_handle: Optional[int] = None
+
+    def _win_mutex_name(self) -> str:
+        try:
+            canon = os.path.normcase(str(self.lock_path.resolve()))
+        except OSError:
+            canon = os.path.normcase(str(self.lock_path))
+        digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
+        return f"Local\\GeminiDockWinLock_{digest}"
+
+    def _acquire_win_mutex(self) -> int:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        handle = kernel32.CreateMutexW(None, 0, self._win_mutex_name())
+        if not handle:
+            raise OSError(f"CreateMutexW failed for {self.lock_path}")
+
+        timeout_ms = max(1, int(self.timeout_sec * 1000.0))
+        res = int(kernel32.WaitForSingleObject(handle, timeout_ms))
+        if res in (WAIT_OBJECT_0, WAIT_ABANDONED):
+            return int(handle)
+        kernel32.CloseHandle(handle)
+        if res == WAIT_TIMEOUT:
+            raise TimeoutError(f"Timed out waiting for lock: {self.lock_path}")
+        raise OSError(f"WaitForSingleObject returned {res} for {self.lock_path}")
+
+    def _release_win_mutex(self) -> None:
+        handle = self._mutex_handle
+        self._mutex_handle = None
+        if not handle:
+            return
+        kernel32 = ctypes.windll.kernel32
+        kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+        kernel32.ReleaseMutex.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        try:
+            kernel32.ReleaseMutex(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+
+    def _safe_unlink(self) -> None:
+        for _ in range(8):
+            try:
+                self.lock_path.unlink(missing_ok=True)
+                return
+            except PermissionError:
+                time.sleep(0.015)
+            except OSError:
+                return
 
     def __enter__(self) -> "FileLock":
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            self._mutex_handle = self._acquire_win_mutex()
+            try:
+                # Reclaim any stale metadata file left by a dead/legacy process, then write our PID atomically.
+                payload = json.dumps({"pid": os.getpid(), "created_at": time.time()}, ensure_ascii=False)
+                self.lock_path.write_text(payload, encoding="utf-8")
+                self._acquired = True
+                return self
+            except Exception:
+                self._release_win_mutex()
+                raise
+
         deadline = time.monotonic() + self.timeout_sec
         while True:
             try:
@@ -440,27 +512,25 @@ class FileLock:
             try:
                 age = time.time() - self.lock_path.stat().st_mtime
                 if age > 5.0:
-                    self.lock_path.unlink(missing_ok=True)
+                    self._safe_unlink()
                     return True
             except OSError:
                 return True
             return False
 
         if not is_pid_alive(owner_pid) or (time.time() - created_at) > self.stale_sec:
-            try:
-                self.lock_path.unlink(missing_ok=True)
-                return True
-            except OSError:
-                return False
+            self._safe_unlink()
+            return not self.lock_path.exists()
         return False
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self._acquired:
-            try:
-                self.lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self._acquired = False
+        try:
+            if self._acquired:
+                self._safe_unlink()
+                self._acquired = False
+        finally:
+            if os.name == "nt":
+                self._release_win_mutex()
 
 
 class DispatchLock(FileLock):

@@ -845,7 +845,8 @@ class GeminiUiaHelper
             }
         }
 
-        bool detected = (hitIdx >= 0) || (hasPos && hasNeg);
+        bool hasAnyConfirmBtn = (confirmButtons != null && confirmButtons.Count > 0);
+        bool detected = (hasPos && hasNeg) || (hasAnyConfirmBtn && hitIdx >= 0);
         if (!detected) return false;
 
         if (!string.IsNullOrEmpty(visibleText))

@@ -1569,6 +1569,41 @@ else:
             self.assertIn(".agents\\skills\\geminidock-win\\SKILL.md", p3.stdout)
             self.assertNotIn(".gemini\\config\\skills", p3.stdout)
 
+    def test_state_file_lock_multiprocess_contention_no_livelock(self) -> None:
+        """Regression test: high-frequency multi-process StateFileLock contention must never livelock on Windows."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td) / "state"
+            worker = Path(td) / "lock_worker.py"
+            worker.write_text(
+                f"""import sys
+from pathlib import Path
+sys.path.insert(0, {str(ROOT)!r})
+import geminidock_win as gd
+sd = Path(sys.argv[1])
+wid = sys.argv[2]
+for i in range(20):
+    gd.save_task_record(sd, f"{{wid}}-{{i}}", {{"task_id": f"{{wid}}-{{i}}", "status": "done"}})
+    _ = gd.load_tasks(sd)
+""",
+                encoding="utf-8",
+            )
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, str(worker), str(state_dir), f"w{idx}"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for idx in range(4)
+            ]
+            for p in procs:
+                out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 0, f"worker failed: {out}\n{err}")
+
+            tasks = gd.load_tasks(state_dir)
+            self.assertEqual(len(tasks), 80)
+            self.assertFalse((state_dir / "tasks.lock").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
