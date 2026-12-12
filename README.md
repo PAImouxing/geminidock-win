@@ -55,8 +55,9 @@ Gemini 桌面端的任务模式目前不能单独调思考强度（effort），�
   "editor_placeholder": "描述任务",
   "is_task_mode": true,
   "busy": false,
-  "gemini_memory_mb": 719.3,
+  "gemini_memory_mb": 732.5,
   "safety": { "cooldown_active": false, "safety_state": "ok" },
+  "helper_health": { "poll_median_ms": 109.0, "slow_warning": false },
   "available_skills": ["coco-backend-guard", "coco-vitest-handoff"]
 }
 
@@ -68,8 +69,9 @@ Gemini 桌面端的任务模式目前不能单独调思考强度（effort），�
   "send_button_ready": true,
   "foreground_unchanged": true,
   "cloaked_after": 2,
-  "dispatch_ms": 379
+  "dispatch_ms": 389
 }
+Doctor Summary: PASS=10 WARN=0 FAIL=0
 ```
 
 `foreground_unchanged: true` 表示前台窗口没动，`cloaked_after: 2` 表示 Gemini 还老实待在虚拟桌面 2。`--dry-run` 只填字确认发送按钮亮了再清空，不会真发消息。
@@ -77,10 +79,10 @@ Gemini 桌面端的任务模式目前不能单独调思考强度（effort），�
 ## 为什么这样设计
 
 1. **关掉 `AutoSetFocus`，不碰键鼠和剪贴板。** 常见的桌面脚本要么把窗口拉到前台，要么占剪贴板发 `Ctrl+V`，正在写代码时非常烦。把 `IUIAutomation2.AutoSetFocus` 设为 `0` 之后，填字、切模式、点按钮全在后台走，桌面 1 完全无感。
-2. **派出去就返回，后台自己盯。** 以前同步等 15 分钟很容易撞上 MCP 客户端超时。现在 `no_wait: true` 会起一个独立的后台进程盯着 `result.md`，主控按需轮询 `status`；同一个仓库默认只允许一个写码任务在跑，跨项目和只读评审可以并发，后台进程不会误读别人窗口的状态。
+2. **派出去就返回，后台自己盯。** 以前同步等 15 分钟很容易撞上 MCP 客户端超时。现在 `no_wait: true` 会起一个独立的后台进程盯着 `result.md`，主控按需轮询 `status`；同一个仓库默认只允许一个写码任务在跑，跨项目和只读评审可以并发，后台进程不会误读别人窗口的状态；超时退场前若仍归属当前窗口会自动点击停止，避免后台空跑改仓。
 3. **关键处一定停下来问人。** 界面弹出「要运行吗 / Allow once」这类确认卡时，后台直接暂停返回退出码 `19`，不会当成卡死乱催促；必须人确认后带着 `user_confirmed: true` 调 `approve` 才会点白名单按钮。
-4. **交活不只信总结，做完扫一遍 `git diff`。** 派单前记下仓库的 `HEAD` 和脏文件基线，任务写完 `DONE` 后自动对照 `allowed_files` 白名单查有没有改出界、有没有偷偷 `git commit`、有没有把 `[REDACTED` 写进源码，把清单直接附在返回结果里。
-5. **不提交黑盒二进制，本机直接编译。** 仓库里只有纯 Python（3.9+ 标准库）和一个 C# 源文件，用 Windows 自带的 `.NET Framework 4.x` `csc.exe` 几秒编出来，不用装 Visual Studio，也省得杀软误报。
+4. **交活不只信总结，做完扫一遍 `git diff`。** 派单前记下仓库的 `HEAD` 和脏文件基线，任务写完 `DONE` 后自动对照 `allowed_files` 白名单查有没有改出界、有没有偷偷 `git commit`、有没有把 `[REDACTED` 写进源码，同时附带纯只读的 `quality_warnings` 提示（绝不擅自删 `DONE` 循环重跑），交由主控决定是否 `followup`。
+5. **不提交黑盒二进制，本机直接编译 + CI 静态防回归。** 仓库里只有纯 Python（3.9+ 标准库）和一个 C# 源文件，用 Windows 自带的 `.NET Framework 4.x` `csc.exe` 几秒编出来；单测与 Windows CI 内置源码静态扫描，硬禁止引入抢焦 API 与凭证路径访问。
 
 ## 环境前提
 
@@ -109,11 +111,12 @@ python .\test_geminidock_win.py
 脚本会自动识别本机 `python.exe` 绝对路径，修改已有配置前会生成 `.bak` 备份：
 
 ```powershell
-# 支持 antigravity / cursor / claude / all / print
-powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent antigravity
+# 支持 antigravity / cursor / claude / codex / all / print（加 -InstallSkill 同时安装宿主 Skill 到 ~/.agents/skills/）
+powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent antigravity -InstallSkill
+powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent codex -InstallSkill
 ```
 
-注册完成后**完全退出并重启一次宿主客户端**，让 `geminidock-win` MCP 生效。
+注册完成后**完全退出并重启一次宿主客户端**，让 `geminidock-win` MCP 生效。`-InstallSkill` 会刻意避开 `~/.gemini/config/skills/`，防止 Gemini 桌面端误读「派活给自己」造成套娃。
 
 ### 第 3 步：把 Gemini 放到虚拟桌面 2 并做干跑验收
 
@@ -154,11 +157,11 @@ powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -DryRunTest
 
 | 工具 | 只读 | 做什么 | 常用参数 |
 | :--- | :---: | :--- | :--- |
-| `check` | 是 | 看窗口、虚拟桌面、Task 模式、内存占用、冷却态、可用 `gemini-skills` | 无 |
-| `dispatch` | 否 | 派任务（支持异步后台盯盘、上下文打包、白名单、规则装配） | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `no_wait`, `wait_seconds`, `dry_run` |
-| `status` | 是 | 看近期任务列表，或按 `task_id` 短等轮询进度、正文和 `audit` 自检 | `task_id`, `wait_seconds`, `max_chars`, `all` |
+| `check` | 是 | 看窗口、虚拟桌面、Task 模式、内存占用、冷却态、Helper 耗时健康、可用 `gemini-skills` | 无 |
+| `dispatch` | 否 | 派任务（支持异步后台盯盘、上下文打包、白名单、规则装配、可选进展延寿） | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `extend_on_progress`, `no_wait`, `wait_seconds`, `dry_run` |
+| `status` | 是 | 看近期任务列表，或按 `task_id` 短等轮询进度、正文和 `audit`（含只读 `quality_warnings`） | `task_id`, `wait_seconds`, `max_chars`, `all` |
 | `approve` | 否 | 点确认卡上的按钮（强制 `user_confirmed: true`） | `task_id`, `button`, `user_confirmed`, `no_wait`, `wait_seconds` |
-| `followup` | 否 | 在原任务线程里追问（默认先核对/切回原会话标题，防发错窗口） | `task_id`, `text`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
+| `followup` | 否 | 在原任务线程里追问或急停纠偏（默认核对/切回原会话，`interrupt: true` 先停再发新指令） | `task_id`, `text`, `interrupt`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
 | `cancel` | 否 | 杀掉后台 watcher，并在后台点 Gemini 的停止按钮 | `task_id` |
 | `list_chats` | 是 | 列出侧边栏里的会话标题 | 无 |
 | `read_chat` | 是 | 读当前或指定标题会话的最新回复和确认卡状态 | `title`, `max_chars` |
@@ -200,6 +203,7 @@ python .\geminidock_win.py reset-cooldown
 %LOCALAPPDATA%\geminidock-win\state\
 ├── tasks.json               任务状态、会话标题和交活后的 diff 自检结果
 ├── safety.json              发信间隔（默认 4s）、冷却状态、当前前台任务 ID
+├── helper_metrics.json      最近 50 次 helper 耗时与超时观测样本（只读告警，不自动重启）
 └── logs\                    后台 watcher 日志，不往项目仓库里塞垃圾
 ```
 

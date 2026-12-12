@@ -948,6 +948,80 @@ class GeminiUiaHelper
         return 0;
     }
 
+    private static bool TryFindAndInvokeChatLink(IUIAutomation2 uia, IUIAutomationElement root, string titleSubstr, out string matchedTitle)
+    {
+        matchedTitle = "";
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
+        var links = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (links == null) return false;
+        for (int i = 0; i < links.Length; i++)
+        {
+            var el = links.GetElement(i);
+            string nm = SafeName(el).Trim();
+            if (nm.IndexOf(titleSubstr, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                var invObj = el.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+                if (invObj == null) continue;
+                var inv = (IUIAutomationInvokePattern)invObj;
+                try
+                {
+                    inv.Invoke();
+                }
+                catch
+                {
+                    try
+                    {
+                        var sipObj = el.GetCurrentPattern(UIA_PatternIds.UIA_ScrollItemPatternId);
+                        if (sipObj != null)
+                        {
+                            ((IUIAutomationScrollItemPattern)sipObj).ScrollIntoView();
+                            Thread.Sleep(80);
+                        }
+                        inv.Invoke();
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+                }
+                Thread.Sleep(250);
+                matchedTitle = nm;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static IUIAutomationScrollPattern TryFindScrollableSidebarContainer(IUIAutomation2 uia, IUIAutomationElement root)
+    {
+        try
+        {
+            var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
+            var links = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+            if (links == null || links.Length == 0) return null;
+            var walker = uia.RawViewWalker;
+            int maxProbe = Math.Min(links.Length, 4);
+            for (int i = 0; i < maxProbe; i++)
+            {
+                var cur = links.GetElement(i);
+                for (int depth = 0; depth < 12 && cur != null; depth++)
+                {
+                    object spObj = null;
+                    try { spObj = cur.GetCurrentPattern(UIA_PatternIds.UIA_ScrollPatternId); } catch { }
+                    if (spObj != null)
+                    {
+                        var sp = (IUIAutomationScrollPattern)spObj;
+                        if (sp.CurrentVerticallyScrollable != 0)
+                            return sp;
+                    }
+                    try { cur = walker.GetParentElement(cur); } catch { cur = null; }
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
     private static int CmdSelectChat(string titleSubstr)
     {
         if (string.IsNullOrWhiteSpace(titleSubstr))
@@ -965,21 +1039,42 @@ class GeminiUiaHelper
 
         var uia = CreateUiaNoFocus();
         var root = GetRoot(uia, hwnd);
-        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
-        var links = root.FindAll(TreeScope.TreeScope_Descendants, cond);
-        if (links != null)
+
+        // Fast path: identical to v2.2 behavior (scan currently materialized links).
+        string matched;
+        if (TryFindAndInvokeChatLink(uia, root, titleSubstr, out matched))
         {
-            for (int i = 0; i < links.Length; i++)
+            Console.WriteLine("{\"ok\":true,\"selected\":" + JsonStr(matched) + ",\"scrolled\":false}");
+            return 0;
+        }
+
+        // Slow fallback: only if fast path missed AND sidebar ancestor actually exposes vertical ScrollPattern.
+        var sp = TryFindScrollableSidebarContainer(uia, root);
+        if (sp != null)
+        {
+            double origPct = -1.0;
+            try { origPct = sp.CurrentVerticalScrollPercent; } catch { }
+            bool found = false;
+            try
             {
-                var el = links.GetElement(i);
-                string nm = SafeName(el).Trim();
-                if (nm.IndexOf(titleSubstr, StringComparison.OrdinalIgnoreCase) >= 0)
+                double[] stops = new double[] { 0.0, 20.0, 40.0, 60.0, 80.0, 100.0 };
+                foreach (double pct in stops)
                 {
-                    var inv = (IUIAutomationInvokePattern)el.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
-                    inv.Invoke();
-                    Thread.Sleep(250);
-                    Console.WriteLine("{\"ok\":true,\"selected\":" + JsonStr(nm) + "}");
-                    return 0;
+                    try { sp.SetScrollPercent(-1.0, pct); } catch { break; }
+                    Thread.Sleep(120);
+                    if (TryFindAndInvokeChatLink(uia, root, titleSubstr, out matched))
+                    {
+                        found = true;
+                        Console.WriteLine("{\"ok\":true,\"selected\":" + JsonStr(matched) + ",\"scrolled\":true}");
+                        return 0;
+                    }
+                }
+            }
+            finally
+            {
+                if (!found && origPct >= 0.0 && origPct <= 100.0)
+                {
+                    try { sp.SetScrollPercent(-1.0, origPct); } catch { }
                 }
             }
         }

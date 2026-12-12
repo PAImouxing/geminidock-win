@@ -53,8 +53,9 @@ With `Gemini.exe` expanded on Virtual Desktop 2, run the dry-run probe from Desk
   "editor_placeholder": "Describe a task",
   "is_task_mode": true,
   "busy": false,
-  "gemini_memory_mb": 719.3,
+  "gemini_memory_mb": 732.5,
   "safety": { "cooldown_active": false, "safety_state": "ok" },
+  "helper_health": { "poll_median_ms": 109.0, "slow_warning": false },
   "available_skills": ["coco-backend-guard", "coco-vitest-handoff"]
 }
 
@@ -66,8 +67,9 @@ With `Gemini.exe` expanded on Virtual Desktop 2, run the dry-run probe from Desk
   "send_button_ready": true,
   "foreground_unchanged": true,
   "cloaked_after": 2,
-  "dispatch_ms": 379
+  "dispatch_ms": 389
 }
+Doctor Summary: PASS=10 WARN=0 FAIL=0
 ```
 
 `foreground_unchanged: true` confirms your active window stayed put; `cloaked_after: 2` confirms Gemini stayed on Virtual Desktop 2. `--dry-run` fills the prompt, confirms the Send button lights up, and clears the editor without sending.
@@ -75,10 +77,10 @@ With `Gemini.exe` expanded on Virtual Desktop 2, run the dry-run probe from Desk
 ## Why It's Built This Way
 
 1. **`CUIAutomation8` with `AutoSetFocus = 0`, no synthetic input.** Keeping `AutoSetFocus = 0` lets typing, mode toggling, and button clicks happen silently in the background so Desktop 1 stays uninterrupted.
-2. **Fire-and-poll instead of blocking for 15 minutes.** `no_wait: true` spawns a detached background watcher tracking `result.md` while your host polls `status`. Same-directory file-mode writes are mutually excluded by default; cross-project tasks and read-only reviews run concurrently without watchers misreading another task's window.
+2. **Fire-and-poll instead of blocking for 15 minutes.** `no_wait: true` spawns a detached background watcher tracking `result.md` while your host polls `status`. Same-directory file-mode writes are mutually excluded by default; cross-project tasks and read-only reviews run concurrently without watchers misreading another task's window; on timeout, the watcher safely clicks Stop only when it still owns the active window.
 3. **Stop and ask a human on confirmation cards.** When Gemini pops up an action prompt (`Do you want to run` / `Allow once`), the watcher halts with exit code `19` instead of nudging it as stalled. Resuming requires `approve` with `user_confirmed: true` and an allowlisted button name.
-4. **Verify the repo after `DONE`, not just the model's summary.** Each dispatch captures a git baseline (`HEAD` and dirty files). On completion, a post-run audit checks `newly_changed_files`, `diff_stat`, unauthorized commits (`head_changed`), `allowed_files` violations, and accidental `[REDACTED` strings in the diff.
-5. **No prebuilt binaries committed.** Pure Python 3.9+ stdlib plus one C# file compiled locally with built-in `.NET Framework 4.x` `csc.exe`—no Visual Studio, no black-box `.exe`.
+4. **Verify the repo after `DONE`, not just the model's summary.** Each dispatch captures a git baseline (`HEAD` and dirty files). On completion, a post-run audit checks `newly_changed_files`, `diff_stat`, unauthorized commits (`head_changed`), `allowed_files` violations, accidental `[REDACTED` strings, and read-only `quality_warnings` (advisory only—never auto-deletes `DONE` or loops).
+5. **No prebuilt binaries committed + static guardrail CI.** Pure Python 3.9+ stdlib plus one C# file compiled locally with built-in `.NET Framework 4.x` `csc.exe`, verified by `windows-latest` CI and static invariant tests forbidding focus-stealing APIs and credential path access.
 
 ## Requirements
 
@@ -105,11 +107,12 @@ python .\test_geminidock_win.py
 ### Step 2: Register MCP in your host agent
 
 ```powershell
-# Supports: antigravity / cursor / claude / all / print (creates .bak backup first)
-powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent antigravity
+# Supports: antigravity / cursor / claude / codex / all / print (creates .bak backup; add -InstallSkill for ~/.agents/skills/)
+powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent antigravity -InstallSkill
+powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent codex -InstallSkill
 ```
 
-Fully restart your host client so `geminidock-win` loads.
+Fully restart your host client so `geminidock-win` loads. `-InstallSkill` intentionally installs outside `~/.gemini/config/skills/` so Gemini Desktop never reads a self-dispatch skill.
 
 ### Step 3: Park Gemini on Virtual Desktop 2 and dry-run
 
@@ -145,11 +148,11 @@ Stdio JSON-RPC 2.0 (newline-delimited and `Content-Length` framing, plus `notifi
 
 | Tool | Read-only | Purpose | Key arguments |
 | :--- | :---: | :--- | :--- |
-| `check` | Yes | Window, Virtual Desktop, Task mode, memory usage, cooldown, and `available_skills` | none |
-| `dispatch` | No | Submit a job (async watcher, context packer, write whitelist, skill profiles) | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `no_wait`, `wait_seconds`, `dry_run` |
-| `status` | Yes | List tasks or long-poll a single `task_id` for state, result, and `audit` | `task_id`, `wait_seconds`, `max_chars`, `all` |
+| `check` | Yes | Window, Virtual Desktop, Task mode, memory, cooldown, `helper_health`, and `available_skills` | none |
+| `dispatch` | No | Submit a job (async watcher, context packer, write whitelist, skill profiles, optional bounded extension) | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `extend_on_progress`, `no_wait`, `wait_seconds`, `dry_run` |
+| `status` | Yes | List tasks or long-poll a single `task_id` for state, result, and `audit` (incl. read-only `quality_warnings`) | `task_id`, `wait_seconds`, `max_chars`, `all` |
 | `approve` | No | Click an allowlisted button on a `needs_approval` card (`user_confirmed: true` required) | `task_id`, `button`, `user_confirmed`, `no_wait`, `wait_seconds` |
-| `followup` | No | Follow up in the same thread (verifies/selects recorded chat title by default) | `task_id`, `text`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
+| `followup` | No | Follow up or steer mid-run in the same thread (`interrupt: true` stops active run before sending) | `task_id`, `text`, `interrupt`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
 | `cancel` | No | Stop the background watcher and click Gemini's Stop button | `task_id` |
 | `list_chats` | Yes | List visible sidebar chat titles | none |
 | `read_chat` | Yes | Read the latest reply and confirmation card state | `title`, `max_chars` |
@@ -182,6 +185,7 @@ python .\geminidock_win.py reset-cooldown
 %LOCALAPPDATA%\geminidock-win\state\
 ├── tasks.json               task ledger, chat titles, and post-run diff audits
 ├── safety.json              4s send pacing, cooldown state, active window task ID
+├── helper_metrics.json      rolling 50-sample helper latency/timeout metrics (read-only warning)
 └── logs\                    background watcher logs (kept out of your repo)
 ```
 

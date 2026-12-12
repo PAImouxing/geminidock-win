@@ -13,6 +13,7 @@ import json
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import time
@@ -38,6 +39,13 @@ INLINE_CONTEXT_THRESHOLD_BYTES = 24 * 1024
 MAX_CONTEXT_BYTES = 2 * 1024 * 1024
 MAX_SINGLE_TEXT_FILE_BYTES = 512 * 1024
 DEFAULT_MIN_SEND_INTERVAL_SEC = 4.0
+
+HELPER_METRICS_MAX_ENTRIES = 50
+SLOW_POLL_WINDOW = 5
+SLOW_POLL_MEDIAN_MS = 8000.0
+SLOW_TIMEOUT_STREAK = 2
+MAX_TOTAL_NUDGES_HARD_CAP = 4
+MAX_PROGRESS_EXTENSIONS = 2
 
 _SENSITIVE_PATH_PATTERNS = (
     re.compile(r"(?:^|[\\/])\.env(?:$|\.)", re.I),
@@ -516,7 +524,10 @@ def load_skill_profiles(profiles: List[str]) -> Tuple[List[str], str]:
 
 
 def _normalize_repo_relpath(p: str) -> str:
-    return str(p or "").replace("\\", "/").lstrip("./").strip()
+    s = str(p or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
 
 
 def _parse_porcelain_files(porcelain_output: str) -> List[str]:
@@ -616,13 +627,89 @@ def _detect_redacted_leaks_in_diff(diff_text: str) -> List[str]:
     return leaked
 
 
+_QUALITY_TEST_HINT_RE = re.compile(
+    r"(?:单元测试|单测|跑通测试|通过测试|pytest|vitest|unittest|npm\s+test|cargo\s+test)",
+    re.I,
+)
+_QUALITY_EVIDENCE_RE = re.compile(
+    r"(?:\d+|passed|pass|ok|通过|跳过|未运行|skipped|verified)",
+    re.I,
+)
+
+
+def _strip_done_for_quality(text: str) -> str:
+    lines = [ln for ln in (text or "").splitlines()]
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines and lines[-1].strip().strip("`*_ \t\r") == "DONE":
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def evaluate_result_quality(
+    result_path: Optional[Path],
+    brief_text: str = "",
+    mode: str = "file",
+    allowed_files: Optional[List[str]] = None,
+    newly_changed: Optional[List[str]] = None,
+    is_git_repo: bool = False,
+) -> List[str]:
+    """Read-only quality hints attached to audit; never mutates result.md or task status."""
+    hints: List[str] = []
+    body = ""
+    if result_path is not None:
+        if not result_path.exists():
+            hints.append("result.md does not exist on disk.")
+        else:
+            try:
+                body = _strip_done_for_quality(result_path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                body = ""
+            if len(body) < 20:
+                hints.append(f"result.md body is unusually short ({len(body)} chars excluding DONE).")
+
+    allowed = [str(x).strip() for x in (allowed_files or []) if str(x).strip()]
+    if mode == "file" and is_git_repo and allowed and not newly_changed:
+        hints.append("allowed_files was specified for file mode, but no repository files were modified.")
+
+    if brief_text and _QUALITY_TEST_HINT_RE.search(brief_text) and body:
+        if not _QUALITY_EVIDENCE_RE.search(body):
+            hints.append("Brief requested tests, but result.md contains no obvious test/numeric verification evidence.")
+
+    return hints
+
+
+def _read_prompt_brief_hint(result_path: Optional[Path]) -> str:
+    if result_path is None:
+        return ""
+    prompt_file = result_path.parent / "prompt.txt"
+    if not prompt_file.exists():
+        return ""
+    try:
+        return prompt_file.read_text(encoding="utf-8", errors="replace")[:16000]
+    except OSError:
+        return ""
+
+
 def run_post_audit(
     target_dir: Path,
     baseline: Optional[Dict[str, Any]],
     allowed_files: Optional[List[str]] = None,
+    result_path: Optional[Path] = None,
+    brief_text: str = "",
+    mode: str = "file",
 ) -> Dict[str, Any]:
+    effective_brief = brief_text or _read_prompt_brief_hint(result_path)
     if not isinstance(baseline, dict) or not baseline.get("is_git_repo"):
-        return {"is_git_repo": False, "passed": True, "warnings": []}
+        q_warnings = evaluate_result_quality(
+            result_path=result_path,
+            brief_text=effective_brief,
+            mode=mode,
+            allowed_files=allowed_files,
+            newly_changed=[],
+            is_git_repo=False,
+        )
+        return {"is_git_repo": False, "passed": True, "warnings": [], "quality_warnings": q_warnings}
 
     repo_root = str(baseline.get("repo_root") or target_dir)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -712,6 +799,15 @@ def run_post_audit(
         if redacted_leaks:
             warnings.append(f"Literal [REDACTED placeholder introduced in diff: {redacted_leaks}")
 
+        q_warnings = evaluate_result_quality(
+            result_path=result_path,
+            brief_text=effective_brief,
+            mode=mode,
+            allowed_files=allowed_files,
+            newly_changed=newly_changed,
+            is_git_repo=True,
+        )
+
         return {
             "is_git_repo": True,
             "head_before": head_before,
@@ -723,10 +819,11 @@ def run_post_audit(
             "scope_violations": scope_violations,
             "redacted_leak_files": redacted_leaks,
             "warnings": warnings,
+            "quality_warnings": q_warnings,
             "passed": len(warnings) == 0,
         }
     except Exception as exc:
-        return {"is_git_repo": True, "passed": True, "warnings": [f"Post-audit skipped due to error: {exc}"]}
+        return {"is_git_repo": True, "passed": True, "warnings": [f"Post-audit skipped due to error: {exc}"], "quality_warnings": []}
 
 
 def _norm_dir_key(path_str: str) -> str:
@@ -757,7 +854,100 @@ def get_helper_bin() -> Path:
     return Path(env_bin) if env_bin else DEFAULT_HELPER
 
 
-def run_helper(args: List[str], timeout_sec: float = 45.0) -> Tuple[int, Dict[str, Any]]:
+def _metrics_path(state_dir: Path) -> Path:
+    return state_dir / "helper_metrics.json"
+
+
+def record_helper_metric(
+    state_dir: Optional[Path],
+    subcmd: str,
+    duration_ms: float,
+    ok: bool,
+    timed_out: bool,
+    code: int,
+) -> None:
+    if state_dir is None:
+        return
+    try:
+        with StateFileLock(state_dir, timeout_sec=3.0):
+            p = _metrics_path(state_dir)
+            items: List[Dict[str, Any]] = []
+            if p.exists():
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw, list):
+                        items = [x for x in raw if isinstance(x, dict)]
+                except Exception:
+                    items = []
+            items.append(
+                {
+                    "ts": round(time.time(), 3),
+                    "subcmd": str(subcmd or ""),
+                    "duration_ms": round(float(duration_ms), 1),
+                    "ok": bool(ok),
+                    "timed_out": bool(timed_out),
+                    "code": int(code),
+                }
+            )
+            items = items[-HELPER_METRICS_MAX_ENTRIES:]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(p)
+    except Exception:
+        pass
+
+
+def get_helper_health_summary(state_dir: Path) -> Dict[str, Any]:
+    p = _metrics_path(state_dir)
+    items: List[Dict[str, Any]] = []
+    if p.exists():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, list):
+                items = [x for x in raw if isinstance(x, dict)]
+        except Exception:
+            items = []
+
+    poll_ms = [
+        float(m.get("duration_ms") or 0.0)
+        for m in items
+        if m.get("subcmd") in ("poll-state", "check")
+    ]
+    recent_poll = poll_ms[-SLOW_POLL_WINDOW:]
+    median_ms = round(statistics.median(recent_poll), 1) if recent_poll else 0.0
+
+    recent_dispatch = [m for m in items if m.get("subcmd") in ("dispatch", "dispatch-watch")][-SLOW_TIMEOUT_STREAK:]
+    timeout_streak = (
+        len(recent_dispatch)
+        if len(recent_dispatch) >= SLOW_TIMEOUT_STREAK and all(bool(m.get("timed_out")) for m in recent_dispatch)
+        else 0
+    )
+
+    slow_warning = False
+    reason = "ok"
+    if len(recent_poll) >= SLOW_POLL_WINDOW and median_ms > SLOW_POLL_MEDIAN_MS:
+        slow_warning = True
+        reason = f"Recent {len(recent_poll)} poll/check calls median {median_ms}ms > {SLOW_POLL_MEDIAN_MS}ms; consider restarting Gemini.exe when idle."
+    elif timeout_streak >= SLOW_TIMEOUT_STREAK:
+        slow_warning = True
+        reason = f"{timeout_streak} consecutive helper dispatch timeouts; consider checking/restarting Gemini.exe when idle."
+
+    return {
+        "sample_count": len(items),
+        "poll_sample_count": len(recent_poll),
+        "poll_median_ms": median_ms,
+        "dispatch_timeout_streak": timeout_streak,
+        "slow_warning": slow_warning,
+        "reason": reason,
+    }
+
+
+def run_helper(
+    args: List[str],
+    timeout_sec: float = 45.0,
+    state_dir: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
     helper = get_helper_bin()
     if not helper.exists():
         return 15, {
@@ -770,20 +960,35 @@ def run_helper(args: List[str], timeout_sec: float = 45.0) -> Tuple[int, Dict[st
     if helper.suffix.lower() == ".py":
         cmd = [sys.executable, str(helper)] + args
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_sec,
-        creationflags=creationflags,
-    )
+    subcmd = str(args[0]) if args else ""
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            creationflags=creationflags,
+        )
+    except subprocess.TimeoutExpired:
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        record_helper_metric(state_dir, subcmd, dur_ms, False, True, 124)
+        return 124, {
+            "ok": False,
+            "code": 124,
+            "error": f"Helper timed out after {timeout_sec}s ({subcmd})",
+        }
+
+    dur_ms = (time.monotonic() - t0) * 1000.0
     out = (proc.stdout or "").strip()
     if not out:
-        return proc.returncode or 1, {
+        code = proc.returncode or 1
+        record_helper_metric(state_dir, subcmd, dur_ms, False, False, code)
+        return code, {
             "ok": False,
-            "code": proc.returncode or 1,
+            "code": code,
             "error": redact_sensitive((proc.stderr or "Empty output from helper").strip()),
         }
     last_line = out.splitlines()[-1].strip()
@@ -791,6 +996,7 @@ def run_helper(args: List[str], timeout_sec: float = 45.0) -> Tuple[int, Dict[st
         parsed = json.loads(last_line)
     except json.JSONDecodeError:
         parsed = {"ok": proc.returncode == 0, "raw": redact_sensitive(out)}
+    record_helper_metric(state_dir, subcmd, dur_ms, proc.returncode == 0 and bool(parsed.get("ok")), False, proc.returncode)
     return proc.returncode, parsed
 
 
@@ -1084,6 +1290,7 @@ def _spawn_detached_watcher(
     poll_sec: float,
     max_nudge: int,
     log_path: Path,
+    extend_on_progress: bool = False,
 ) -> int:
     """Spawn a detached Windows background watcher that never inherits MCP stdout."""
     cmd = [
@@ -1103,6 +1310,8 @@ def _spawn_detached_watcher(
         "--max-nudge",
         str(max_nudge),
     ]
+    if extend_on_progress:
+        cmd.append("--extend-on-progress")
     child_env = os.environ.copy()
     child_env["PYTHONUTF8"] = "1"
     child_env["PYTHONIOENCODING"] = "utf-8"
@@ -1138,10 +1347,13 @@ def ensure_task_audit(state_dir: Path, task_id: str) -> Optional[Dict[str, Any]]
         return None
     if isinstance(rec.get("audit"), dict):
         return rec["audit"]
+    rp = Path(str(rec.get("result_path"))) if rec.get("result_path") else None
     audit = run_post_audit(
         Path(str(rec.get("dir") or ".")),
         rec.get("git_baseline") if isinstance(rec.get("git_baseline"), dict) else None,
         rec.get("allowed_files") if isinstance(rec.get("allowed_files"), list) else None,
+        result_path=rp,
+        mode=str(rec.get("mode") or "file"),
     )
     update_task_record(state_dir, task_id, lambda r: (r.__setitem__("audit", audit) or True) if not isinstance(r.get("audit"), dict) else False)
     return audit
@@ -1214,9 +1426,11 @@ def _select_task_chat_if_needed(chat_title: str) -> Tuple[bool, str]:
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    code, data = run_helper(["check"])
+    state_dir = Path(args.state_dir)
+    code, data = run_helper(["check"], state_dir=state_dir)
     if isinstance(data, dict):
-        data["safety"] = get_safety_summary(Path(args.state_dir))
+        data["safety"] = get_safety_summary(state_dir)
+        data["helper_health"] = get_helper_health_summary(state_dir)
         data["available_skills"] = list_available_skills()
     print(json.dumps(data, ensure_ascii=False, indent=2))
     return code
@@ -1305,7 +1519,18 @@ def cmd_status(args: argparse.Namespace) -> int:
         c.pop("worker_token", None)
         c.pop("git_baseline", None)
         cleaned.append(c)
-    print(json.dumps({"ok": True, "state_dir": str(state_dir), "tasks": cleaned}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "state_dir": str(state_dir),
+                "helper_health": get_helper_health_summary(state_dir),
+                "tasks": cleaned,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -1495,7 +1720,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             return code or 1
         reply_text = redact_sensitive(str(res.get("result") or "").strip())
         result_path.write_text(reply_text + ("\n" if reply_text.endswith("DONE") else "\nDONE\n"), encoding="utf-8")
-        audit = run_post_audit(target_dir, git_baseline, allowed_files)
+        audit = run_post_audit(target_dir, git_baseline, allowed_files, result_path=result_path, brief_text=brief_text, mode=args.mode)
         record["status"] = "done"
         record["finished_at"] = time.time()
         record["audit"] = audit
@@ -1540,7 +1765,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 save_task_record(state_dir, task_id, record)
                 print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
                 return ERR_SAFETY_BLOCK
-        code, res = run_helper(helper_args, timeout_sec=60.0)
+        code, res = run_helper(helper_args, timeout_sec=60.0, state_dir=state_dir)
 
     if code != 0 or not res.get("ok"):
         record["status"] = "failed"
@@ -1564,9 +1789,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     set_active_window_task(state_dir, task_id)
 
     watcher_log = state_dir / "logs" / f"{task_id}.log"
+    extend_on_progress = bool(getattr(args, "extend_on_progress", False))
     if args.no_wait:
         if args.mode == "file" and result_is_done(result_path):
-            audit = run_post_audit(target_dir, git_baseline, allowed_files)
+            audit = run_post_audit(target_dir, git_baseline, allowed_files, result_path=result_path, brief_text=brief_text, mode=args.mode)
             record["status"] = "done"
             record["finished_at"] = time.time()
             record["audit"] = audit
@@ -1585,6 +1811,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             poll_sec=args.poll_interval,
             max_nudge=args.max_nudge,
             log_path=watcher_log,
+            extend_on_progress=extend_on_progress,
         )
         update_task_record(
             state_dir,
@@ -1638,6 +1865,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         poll_sec=args.poll_interval,
         max_nudge=args.max_nudge,
         emit_stdout=True,
+        extend_on_progress=extend_on_progress,
     )
 
 
@@ -1665,6 +1893,42 @@ def _is_watch_superseded(state_dir: Path, task_id: str, worker_token: Optional[s
     return cur.get("worker_token") != worker_token
 
 
+def _latest_task_artifact_stamp(result_path: Path) -> Tuple[float, int]:
+    """Return (latest_mtime, result_size) under the task directory, ignoring nudge files."""
+    latest_mtime = 0.0
+    result_size = 0
+    try:
+        if result_path.exists():
+            st = result_path.stat()
+            result_size = int(st.st_size)
+            latest_mtime = max(latest_mtime, float(st.st_mtime))
+    except OSError:
+        pass
+    try:
+        parent = result_path.parent
+        if parent.exists():
+            for child in parent.iterdir():
+                if child.name.startswith("nudge_") or child.name.startswith("followup-"):
+                    continue
+                try:
+                    latest_mtime = max(latest_mtime, float(child.stat().st_mtime))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return latest_mtime, result_size
+
+
+def _get_min_timeout_sec() -> float:
+    raw = os.environ.get("GEMINIDOCK_MIN_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.2, float(raw))
+        except ValueError:
+            pass
+    return 10.0
+
+
 def _wait_for_completion(
     state_dir: Path,
     task_id: str,
@@ -1676,14 +1940,24 @@ def _wait_for_completion(
     max_nudge: int,
     emit_stdout: bool = True,
     worker_token: Optional[str] = None,
+    extend_on_progress: bool = False,
 ) -> int:
-    deadline = time.monotonic() + max(10.0, timeout_min * 60.0)
+    start_mono = time.monotonic()
+    initial_budget_sec = max(_get_min_timeout_sec(), timeout_min * 60.0)
+    deadline = start_mono + initial_budget_sec
+    max_deadline = start_mono + initial_budget_sec * 2.0
+    extended_count = 0
     idle_strikes = 0
     nudges = 0
+    total_nudges = 0
+    max_total_nudges = max(int(max_nudge), MAX_TOTAL_NUDGES_HARD_CAP)
     last_tail = ""
     last_ui_poll = 0.0
-    file_check_step = max(0.08, min(poll_sec, 0.2))
-    ui_poll_interval = max(0.5, min(6.0, poll_sec * 12.0)) if mode == "file" else max(0.15, poll_sec)
+    file_check_step = max(0.05, min(poll_sec, 0.2))
+    ui_poll_interval = max(0.3, min(6.0, poll_sec * 12.0)) if mode == "file" else max(0.15, poll_sec)
+
+    last_artifact_mtime, last_result_size = _latest_task_artifact_stamp(result_path)
+    last_progress_mono = 0.0
 
     def _commit(status: str, extra: Optional[Dict[str, Any]] = None) -> bool:
         def _mut(r: Dict[str, Any]) -> bool:
@@ -1710,15 +1984,51 @@ def _wait_for_completion(
             return True
         return False
 
-    while time.monotonic() < deadline:
+    while True:
+        now_loop = time.monotonic()
+        if now_loop >= deadline:
+            active_window = min(90.0, max(1.0, initial_budget_sec * 0.5))
+            if (
+                extend_on_progress
+                and extended_count < MAX_PROGRESS_EXTENSIONS
+                and last_progress_mono > 0.0
+                and (now_loop - last_progress_mono) <= active_window
+                and deadline < max_deadline
+            ):
+                step = min(300.0, initial_budget_sec * 0.5, max_deadline - deadline)
+                if step > 0.05:
+                    deadline += step
+                    extended_count += 1
+                    update_task_record(
+                        state_dir,
+                        task_id,
+                        lambda r: (r.__setitem__("extended_count", extended_count) or True)
+                        if (not worker_token or r.get("worker_token") == worker_token)
+                        else False,
+                    )
+                    continue
+            break
+
         if _is_watch_superseded(state_dir, task_id, worker_token):
             return 0
+
+        if mode == "file":
+            cur_mtime, cur_size = _latest_task_artifact_stamp(result_path)
+            if cur_mtime > last_artifact_mtime or cur_size > last_result_size:
+                if cur_size > last_result_size:
+                    nudges = 0
+                last_artifact_mtime = max(last_artifact_mtime, cur_mtime)
+                last_result_size = max(last_result_size, cur_size)
+                last_progress_mono = time.monotonic()
+                idle_strikes = 0
 
         if mode == "file" and result_is_done(result_path):
             audit = run_post_audit(
                 Path(str(record.get("dir") or result_path.parent)),
                 record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None,
                 record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None,
+                result_path=result_path,
+                mode=mode,
             )
             _commit("done", {"approval": None, "error": None, "audit": audit})
             content = redact_sensitive(result_path.read_text(encoding="utf-8", errors="replace"))
@@ -1752,7 +2062,7 @@ def _wait_for_completion(
             continue
 
         last_ui_poll = now
-        code, poll = run_helper(["poll-state"], timeout_sec=30.0)
+        code, poll = run_helper(["poll-state"], timeout_sec=30.0, state_dir=state_dir)
         if code == 0 and poll.get("ok"):
             if not record.get("chat_title") and str(poll.get("chats_top") or "").strip():
                 title_now = str(poll["chats_top"]).strip()
@@ -1812,6 +2122,8 @@ def _wait_for_completion(
                         Path(str(record.get("dir") or result_path.parent)),
                         record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None,
                         record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None,
+                        result_path=result_path,
+                        mode=mode,
                     )
                     _commit("done", {"approval": None, "error": None, "audit": audit})
                     if emit_stdout:
@@ -1832,16 +2144,35 @@ def _wait_for_completion(
                     return 0
 
                 if mode == "file" and idle_strikes >= 3:
-                    if nudges < max_nudge:
-                        nudges += 1
-                        idle_strikes = 0
-                        nudge_file = result_path.parent / f"nudge_{nudges}.txt"
-                        nudge_file.write_text(
-                            f"请继续完成任务并把最终结果写入 `{result_path}`，最后一行单独写 `DONE`。",
-                            encoding="utf-8",
-                        )
+                    # File progress guard: defer stalled/nudge if artifacts were written very recently.
+                    progress_grace = max(1.5, ui_poll_interval * 2.0)
+                    if last_progress_mono > 0.0 and (time.monotonic() - last_progress_mono) < progress_grace:
+                        idle_strikes = 1
+                    elif nudges < max_nudge and total_nudges < max_total_nudges:
                         with DispatchLock(state_dir):
-                            run_helper(["dispatch", "--prompt-file", str(nudge_file), "--no-new-chat", "--no-require-task-mode"])
+                            # Double-check ownership, completion, and safety cooldown inside lock to prevent crosstalk.
+                            cur_owner = get_active_window_task(state_dir)
+                            if (cur_owner and cur_owner != task_id) or result_is_done(result_path):
+                                idle_strikes = 0
+                            else:
+                                blocked_payload, _ = enforce_send_pacing_and_cooldown(state_dir)
+                                if blocked_payload is not None:
+                                    _commit("blocked_safety", {"safety": blocked_payload.get("safety"), "error": blocked_payload.get("error")})
+                                    if emit_stdout:
+                                        print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
+                                    return ERR_SAFETY_BLOCK
+                                nudges += 1
+                                total_nudges += 1
+                                idle_strikes = 0
+                                nudge_file = result_path.parent / f"nudge_{total_nudges}.txt"
+                                nudge_file.write_text(
+                                    f"请继续完成任务并把最终结果写入 `{result_path}`，最后一行单独写 `DONE`。",
+                                    encoding="utf-8",
+                                )
+                                run_helper(
+                                    ["dispatch", "--prompt-file", str(nudge_file), "--no-new-chat", "--no-require-task-mode"],
+                                    state_dir=state_dir,
+                                )
                     else:
                         _commit("stalled", {"error": "Generation stopped before DONE appeared in result.md"})
                         if emit_stdout:
@@ -1863,7 +2194,25 @@ def _wait_for_completion(
 
         time.sleep(file_check_step if mode == "file" else max(0.15, poll_sec))
 
-    _commit("timeout", {"error": f"Timed out after {timeout_min} min waiting for completion."})
+    # Safe stop on timeout: only click Stop if this task still owns the active Gemini window.
+    stopped_on_timeout = False
+    try:
+        with DispatchLock(state_dir, timeout_sec=10.0):
+            cur_owner = get_active_window_task(state_dir)
+            if not cur_owner or cur_owner == task_id:
+                sc, sres = run_helper(["stop"], timeout_sec=15.0, state_dir=state_dir)
+                stopped_on_timeout = sc == 0 and bool(sres.get("ok"))
+    except Exception:
+        stopped_on_timeout = False
+
+    _commit(
+        "timeout",
+        {
+            "error": f"Timed out after {timeout_min} min waiting for completion.",
+            "stopped_on_timeout": stopped_on_timeout,
+            "extended_count": extended_count,
+        },
+    )
     if emit_stdout:
         print(
             json.dumps(
@@ -1872,6 +2221,8 @@ def _wait_for_completion(
                     "code": 124,
                     "task_id": task_id,
                     "error": f"Timed out after {timeout_min} min waiting for completion.",
+                    "stopped_on_timeout": stopped_on_timeout,
+                    "extended_count": extended_count,
                     "result_path": str(result_path),
                 },
                 ensure_ascii=False,
@@ -1899,6 +2250,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         max_nudge=args.max_nudge,
         emit_stdout=False,
         worker_token=args.worker_token,
+        extend_on_progress=bool(getattr(args, "extend_on_progress", False)),
     )
 
 
@@ -2084,15 +2436,26 @@ def cmd_followup(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "code": 2, "error": f"Unknown task_id: {args.task_id}"}, ensure_ascii=False))
         return 2
 
-    if rec.get("status") == "running":
-        print(json.dumps({"ok": False, "code": 18, "task_id": args.task_id, "error": "Task is currently running. Wait for completion or call cancel first."}, ensure_ascii=False, indent=2))
+    interrupt = bool(getattr(args, "interrupt", False))
+    if rec.get("status") == "running" and not interrupt:
+        print(json.dumps({"ok": False, "code": 18, "task_id": args.task_id, "error": "Task is currently running. Wait for completion, call cancel first, or pass --interrupt to steer."}, ensure_ascii=False, indent=2))
         return 18
+
+    interrupted_prev = False
+    if interrupt and not args.dry_run:
+        prev_pid = int(rec.get("worker_pid") or 0)
+        if prev_pid > 0 and is_pid_alive(prev_pid):
+            terminate_pid(prev_pid)
+        # Invalidate any running watcher immediately before stopping Gemini.
+        pre_token = uuid.uuid4().hex[:12]
+        update_task_record(state_dir, args.task_id, lambda r: (r.__setitem__("worker_token", pre_token) or r.pop("worker_pid", None) or True))
 
     result_path = Path(rec["result_path"])
     followup_file = result_path.parent / f"followup-{int(time.time())}.txt"
     followup_file.parent.mkdir(parents=True, exist_ok=True)
+    header_tag = "STEER / INTERRUPT" if interrupt else "FOLLOWUP"
     prompt = (
-        f"[FOLLOWUP task_id={args.task_id}]\n"
+        f"[{header_tag} task_id={args.task_id}]\n"
         f"{args.text.strip()}\n\n"
         f"完成后请更新 `{result_path}` 并在最后一行单独写 `DONE`。"
     )
@@ -2136,15 +2499,24 @@ def cmd_followup(args: argparse.Namespace) -> int:
                     )
                 )
                 return 14
-        code, res = run_helper(helper_args, timeout_sec=60.0)
+        if interrupt and not args.dry_run:
+            sc, sres = run_helper(["stop"], timeout_sec=20.0, state_dir=state_dir)
+            interrupted_prev = sc == 0 and bool(sres.get("ok"))
+            stop_wait_deadline = time.monotonic() + 5.0
+            while time.monotonic() < stop_wait_deadline:
+                pc, pdata = run_helper(["poll-state"], timeout_sec=10.0, state_dir=state_dir)
+                if pc == 0 and pdata.get("ok") and not bool(pdata.get("busy")):
+                    break
+                time.sleep(0.35)
+        code, res = run_helper(helper_args, timeout_sec=60.0, state_dir=state_dir)
 
     if code != 0 or not res.get("ok"):
-        print(json.dumps({"ok": False, "code": code, "task_id": args.task_id, "helper": res}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": False, "code": code, "task_id": args.task_id, "interrupted": interrupted_prev, "helper": res}, ensure_ascii=False, indent=2))
         return code or 1
 
     if args.dry_run:
         followup_file.unlink(missing_ok=True)
-        print(json.dumps({"ok": True, "dry_run": True, "task_id": args.task_id, "chat_switch": chat_switch_detail, "helper": res}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, "dry_run": True, "task_id": args.task_id, "interrupt": interrupt, "chat_switch": chat_switch_detail, "helper": res}, ensure_ascii=False, indent=2))
         return 0
 
     worker_token = uuid.uuid4().hex[:12]
@@ -2155,6 +2527,8 @@ def cmd_followup(args: argparse.Namespace) -> int:
         r.pop("approval", None)
         r.pop("error", None)
         r.pop("audit", None)
+        if interrupt:
+            r["steered_count"] = int(r.get("steered_count") or 0) + 1
         if not r.get("chat_title") and str(res.get("chats_top") or "").strip():
             r["chat_title"] = str(res["chats_top"]).strip()
         return True
@@ -2259,6 +2633,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_disp.add_argument("--skill-profile", action="append", default=[], help="Repeatable gemini-skills profile name to auto-mount into task prompt")
     sp_disp.add_argument("--allowed-file", action="append", default=[], help="Repeatable relative path or glob whitelist for prompt fence and post-run audit")
     sp_disp.add_argument("--allow-concurrent-same-dir", action="store_true", help="Override default repo write fence allowing concurrent file-mode tasks in same dir")
+    sp_disp.add_argument("--extend-on-progress", action="store_true", help="Allow bounded timeout extension (up to 2x) if task artifacts keep growing")
     sp_disp.add_argument("--dry-run", action="store_true", help="Verify background SetValue + Send button ready without clicking Send")
     sp_disp.set_defaults(func=cmd_dispatch)
 
@@ -2271,6 +2646,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fu.add_argument("--no-wait", action="store_true", help="Spawn detached background watcher after submitting followup")
     sp_fu.add_argument("--wait-seconds", type=float, default=0.0, help="Optional short wait (0..25s) when --no-wait is set")
     sp_fu.add_argument("--force-current-chat", action="store_true", help="Skip chat_title verification and send to current open chat")
+    sp_fu.add_argument("--interrupt", action="store_true", help="Stop an actively running task in this thread before sending the new steering instruction")
     sp_fu.add_argument("--dry-run", action="store_true", help="Verify without clicking Send")
     sp_fu.set_defaults(func=cmd_followup)
 
@@ -2296,6 +2672,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_watch.add_argument("--timeout", type=float, default=15.0)
     sp_watch.add_argument("--poll-interval", type=float, default=0.18)
     sp_watch.add_argument("--max-nudge", type=int, default=1)
+    sp_watch.add_argument("--extend-on-progress", action="store_true")
     sp_watch.set_defaults(func=cmd_watch)
 
     return p

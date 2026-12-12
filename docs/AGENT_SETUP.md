@@ -34,7 +34,7 @@
    powershell -ExecutionPolicy Bypass -File "$InstallDir\build.ps1"
    python "$InstallDir\test_geminidock_win.py"
    ```
-   - 确认输出 `Build succeeded` 与 `Ran 5 tests ... OK`。
+   - 确认输出 `Build succeeded` 与 `Ran 26 tests ... OK`（全部通过）。
 
 ---
 
@@ -43,12 +43,14 @@
 运行一键注册脚本（会自动识别本机 `python.exe` 绝对路径、生成 `.bak` 备份、绝不覆盖用户原有其他 MCP）：
 
 ```powershell
-# 按当前宿主选择：antigravity / cursor / claude / all / print
-powershell -ExecutionPolicy Bypass -File "$InstallDir\setup-agent.ps1" -Agent antigravity
+# 按当前宿主选择：antigravity / cursor / claude / codex / all / print（加 -InstallSkill 同时安装宿主 Skill 到 ~/.agents/skills/）
+powershell -ExecutionPolicy Bypass -File "$InstallDir\setup-agent.ps1" -Agent antigravity -InstallSkill
+# 若用户使用 Codex，可直接运行（自动备份并更新 ~/.codex/config.toml）：
+powershell -ExecutionPolicy Bypass -File "$InstallDir\setup-agent.ps1" -Agent codex -InstallSkill
 ```
 
-- 如果用户使用的是 **Codex CLI / 其他客户端**，执行 `setup-agent.ps1 -Agent print` 打印标准 JSON 片段并合并到对应配置文件。
-- **提醒用户**：配置写完后需要**重启一次宿主客户端（或重载 MCP）**，新工具 `check` / `dispatch` / `followup` / `status` 才会生效。
+- 如果用户使用其他客户端，执行 `setup-agent.ps1 -Agent print` 打印标准 JSON 与 TOML 片段并合并到对应配置文件。
+- **提醒用户**：配置写完后需要**重启一次宿主客户端（或重载 MCP）**，新工具 `check` / `dispatch` / `followup` / `status` / `approve` / `cancel` / `list_chats` / `read_chat` 才会生效。
 
 ---
 

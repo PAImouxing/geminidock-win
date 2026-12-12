@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1047,6 +1048,526 @@ class TestGeminiDockWin(unittest.TestCase):
                     os.environ.pop("GEMINIDOCK_SKILLS_DIR", None)
                 else:
                     os.environ["GEMINIDOCK_SKILLS_DIR"] = old_sk
+
+    def test_mcp_schema_includes_v23_optional_controls_without_tool_bloat(self) -> None:
+        resp = mcp_server.handle_message({"jsonrpc": "2.0", "id": 23, "method": "tools/list", "params": {}})
+        tools = resp["result"]["tools"]
+        self.assertEqual(len(tools), 8)
+        dispatch_props = next(t["inputSchema"]["properties"] for t in tools if t["name"] == "dispatch")
+        self.assertEqual(dispatch_props["extend_on_progress"]["type"], "boolean")
+        followup_props = next(t["inputSchema"]["properties"] for t in tools if t["name"] == "followup")
+        self.assertEqual(followup_props["interrupt"]["type"], "boolean")
+
+    def test_static_zero_focus_steal_and_zero_credential_invariants(self) -> None:
+        cs_text = (ROOT / "win_uia_helper.cs").read_text(encoding="utf-8")
+        # Strip C# block and line comments so explanatory comments don't cause false positives while real calls remain strictly forbidden.
+        cs_code = re.sub(r"/\*.*?\*/", "", cs_text, flags=re.S)
+        cs_code = re.sub(r"//[^\n]*", "", cs_code)
+        self.assertIn("AutoSetFocus = 0", cs_code)
+        forbidden_cs_tokens = [
+            "SetForegroundWindow",
+            "ShowWindow(",
+            "BringWindowToTop",
+            "SwitchToThisWindow",
+            "SendKeys",
+            "Clipboard.",
+            "AutoSetFocus = 1",
+            "SetFocus(",
+        ]
+        for tok in forbidden_cs_tokens:
+            self.assertNotIn(tok, cs_code, f"Forbidden focus/input API detected in win_uia_helper.cs: {tok}")
+
+        for rel in ("win_uia_helper.cs", "geminidock_win.py", "mcp_server.py"):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            for cred_tok in ("Login Data", "Local State", "account_config", "Network\\Cookies"):
+                self.assertNotIn(cred_tok, src, f"Forbidden credential path reference in {rel}: {cred_tok}")
+
+        # Verify dotfile/dotdir path normalization preserves leading dot (guards .gemini-task/ exclusion).
+        self.assertEqual(gd._normalize_repo_relpath(".gemini-task/t-1/result.md"), ".gemini-task/t-1/result.md")
+        self.assertEqual(gd._normalize_repo_relpath("./.gemini-task/t-1/result.md"), ".gemini-task/t-1/result.md")
+        self.assertEqual(gd._normalize_repo_relpath("./src/a.py"), "src/a.py")
+        self.assertEqual(gd._normalize_repo_relpath(".gitignore"), ".gitignore")
+        self.assertEqual(gd._parse_porcelain_files("?? .gemini-task/t-1/result.md\n"), [])
+
+    def test_timeout_clicks_stop_only_when_owning_window(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "proj"
+            target_dir.mkdir()
+            calls_log = td_path / "helper_calls.log"
+            mock_helper = td_path / "mock_helper.py"
+            mock_helper.write_text(
+                f"""import json, sys
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "dispatch":
+    print(json.dumps({{"ok": True, "chats_top": "Timeout Thread"}}))
+elif cmd == "poll-state":
+    print(json.dumps({{"ok": True, "busy": True, "has_confirm_card": False, "chats_top": "Timeout Thread", "text_tail": "still working"}}))
+elif cmd == "stop":
+    print(json.dumps({{"ok": True, "stopped": True}}))
+else:
+    print(json.dumps({{"ok": True}}))
+""",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+            env["GEMINIDOCK_MIN_TIMEOUT_SEC"] = "0.5"
+
+            # Case A: task still owns active window -> timeout must click stop.
+            r1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "long task",
+                    "--timeout",
+                    "0.01",
+                    "--poll-interval",
+                    "0.1",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(r1.returncode, 124, r1.stdout + r1.stderr)
+            d1 = json.loads(r1.stdout)
+            self.assertTrue(d1["stopped_on_timeout"])
+            self.assertIn("stop", calls_log.read_text(encoding="utf-8").splitlines())
+
+            # Case B: another task took window ownership -> timeout must NOT click stop.
+            calls_log.unlink(missing_ok=True)
+            old_helper = os.environ.get("GEMINIDOCK_HELPER_BIN")
+            old_min = os.environ.get("GEMINIDOCK_MIN_TIMEOUT_SEC")
+            os.environ["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            os.environ["GEMINIDOCK_MIN_TIMEOUT_SEC"] = "0.4"
+            try:
+                rp2 = target_dir / ".gemini-task" / "t-other-owner" / "result.md"
+                rp2.parent.mkdir(parents=True, exist_ok=True)
+                rec2 = {"task_id": "t-other-owner", "dir": str(target_dir), "result_path": str(rp2), "mode": "file", "status": "running"}
+                gd.save_task_record(state_dir, "t-other-owner", rec2)
+                gd.set_active_window_task(state_dir, "some-newer-task")
+                rc2 = gd._wait_for_completion(
+                    state_dir=state_dir,
+                    task_id="t-other-owner",
+                    record=rec2,
+                    result_path=rp2,
+                    mode="file",
+                    timeout_min=0.005,
+                    poll_sec=0.08,
+                    max_nudge=0,
+                    emit_stdout=False,
+                )
+                self.assertEqual(rc2, 124)
+                saved2 = gd.reconcile_and_load_task(state_dir, "t-other-owner")
+                self.assertFalse(saved2.get("stopped_on_timeout"))
+                logged = calls_log.read_text(encoding="utf-8").splitlines() if calls_log.exists() else []
+                self.assertNotIn("stop", logged)
+            finally:
+                if old_helper is None:
+                    os.environ.pop("GEMINIDOCK_HELPER_BIN", None)
+                else:
+                    os.environ["GEMINIDOCK_HELPER_BIN"] = old_helper
+                if old_min is None:
+                    os.environ.pop("GEMINIDOCK_MIN_TIMEOUT_SEC", None)
+                else:
+                    os.environ["GEMINIDOCK_MIN_TIMEOUT_SEC"] = old_min
+
+    def test_file_progress_defers_stalled_and_enforces_2x_extension_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "proj"
+            target_dir.mkdir()
+            mock_helper = td_path / "mock_helper.py"
+            mock_helper.write_text(
+                """import json, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "poll-state":
+    print(json.dumps({"ok": True, "busy": True, "has_confirm_card": False, "chats_top": "Progress Chat", "text_tail": "writing..."}))
+elif cmd == "stop":
+    print(json.dumps({"ok": True, "stopped": True}))
+else:
+    print(json.dumps({"ok": True}))
+""",
+                encoding="utf-8",
+            )
+            old_helper = os.environ.get("GEMINIDOCK_HELPER_BIN")
+            old_min = os.environ.get("GEMINIDOCK_MIN_TIMEOUT_SEC")
+            os.environ["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            os.environ["GEMINIDOCK_MIN_TIMEOUT_SEC"] = "0.5"
+            try:
+                # Case 1: default extend_on_progress=False never extends timeout even with writes.
+                rp_default = target_dir / ".gemini-task" / "t-no-ext" / "result.md"
+                rp_default.parent.mkdir(parents=True, exist_ok=True)
+                rec_default = {"task_id": "t-no-ext", "dir": str(target_dir), "result_path": str(rp_default), "mode": "file", "status": "running"}
+                gd.save_task_record(state_dir, "t-no-ext", rec_default)
+                gd.set_active_window_task(state_dir, "t-no-ext")
+                stop_w1 = threading.Event()
+
+                def _w1() -> None:
+                    i = 0
+                    while not stop_w1.is_set() and i < 15:
+                        rp_default.write_text(f"chunk {i}\n", encoding="utf-8")
+                        i += 1
+                        time.sleep(0.1)
+
+                t1 = threading.Thread(target=_w1, daemon=True)
+                t1.start()
+                rc_def = gd._wait_for_completion(
+                    state_dir=state_dir,
+                    task_id="t-no-ext",
+                    record=rec_default,
+                    result_path=rp_default,
+                    mode="file",
+                    timeout_min=0.005,
+                    poll_sec=0.06,
+                    max_nudge=0,
+                    emit_stdout=False,
+                    extend_on_progress=False,
+                )
+                stop_w1.set()
+                t1.join(timeout=2.0)
+                self.assertEqual(rc_def, 124)
+                self.assertEqual(gd.reconcile_and_load_task(state_dir, "t-no-ext").get("extended_count"), 0)
+
+                # Case 2: extend_on_progress=True extends once and completes when DONE lands.
+                rp_ok = target_dir / ".gemini-task" / "t-ext-ok" / "result.md"
+                rp_ok.parent.mkdir(parents=True, exist_ok=True)
+                rec_ok = {"task_id": "t-ext-ok", "dir": str(target_dir), "result_path": str(rp_ok), "mode": "file", "status": "running"}
+                gd.save_task_record(state_dir, "t-ext-ok", rec_ok)
+                gd.set_active_window_task(state_dir, "t-ext-ok")
+
+                def _w2() -> None:
+                    time.sleep(0.25)
+                    rp_ok.write_text("partial progress chunk 1\n", encoding="utf-8")
+                    time.sleep(0.45)
+                    rp_ok.write_text("partial progress chunk 1\nfinal verification passed 3/3\nDONE\n", encoding="utf-8")
+
+                t2 = threading.Thread(target=_w2, daemon=True)
+                t2.start()
+                rc_ok = gd._wait_for_completion(
+                    state_dir=state_dir,
+                    task_id="t-ext-ok",
+                    record=rec_ok,
+                    result_path=rp_ok,
+                    mode="file",
+                    timeout_min=0.005,
+                    poll_sec=0.06,
+                    max_nudge=0,
+                    emit_stdout=False,
+                    extend_on_progress=True,
+                )
+                t2.join(timeout=2.0)
+                self.assertEqual(rc_ok, 0)
+                saved_ok = gd.reconcile_and_load_task(state_dir, "t-ext-ok")
+                self.assertEqual(saved_ok["status"], "done")
+                self.assertGreaterEqual(int(saved_ok.get("extended_count") or 0), 1)
+
+                # Case 3: endless writes without DONE must still hit 2x cap and exit 124 (anti-infinite-loop).
+                rp_cap = target_dir / ".gemini-task" / "t-ext-cap" / "result.md"
+                rp_cap.parent.mkdir(parents=True, exist_ok=True)
+                rec_cap = {"task_id": "t-ext-cap", "dir": str(target_dir), "result_path": str(rp_cap), "mode": "file", "status": "running"}
+                gd.save_task_record(state_dir, "t-ext-cap", rec_cap)
+                gd.set_active_window_task(state_dir, "t-ext-cap")
+                stop_w3 = threading.Event()
+
+                def _w3() -> None:
+                    i = 0
+                    while not stop_w3.is_set() and i < 40:
+                        rp_cap.write_text(f"endless chunk {i}\n" * (i + 1), encoding="utf-8")
+                        i += 1
+                        time.sleep(0.08)
+
+                t3 = threading.Thread(target=_w3, daemon=True)
+                t3.start()
+                rc_cap = gd._wait_for_completion(
+                    state_dir=state_dir,
+                    task_id="t-ext-cap",
+                    record=rec_cap,
+                    result_path=rp_cap,
+                    mode="file",
+                    timeout_min=0.005,
+                    poll_sec=0.06,
+                    max_nudge=0,
+                    emit_stdout=False,
+                    extend_on_progress=True,
+                )
+                stop_w3.set()
+                t3.join(timeout=2.0)
+                self.assertEqual(rc_cap, 124)
+                saved_cap = gd.reconcile_and_load_task(state_dir, "t-ext-cap")
+                self.assertEqual(saved_cap["extended_count"], gd.MAX_PROGRESS_EXTENSIONS)
+                self.assertTrue(saved_cap["stopped_on_timeout"])
+            finally:
+                if old_helper is None:
+                    os.environ.pop("GEMINIDOCK_HELPER_BIN", None)
+                else:
+                    os.environ["GEMINIDOCK_HELPER_BIN"] = old_helper
+                if old_min is None:
+                    os.environ.pop("GEMINIDOCK_MIN_TIMEOUT_SEC", None)
+                else:
+                    os.environ["GEMINIDOCK_MIN_TIMEOUT_SEC"] = old_min
+
+    def test_nudge_double_checks_ownership_inside_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "proj"
+            target_dir.mkdir()
+            calls_log = td_path / "nudge_calls.log"
+            mock_helper = td_path / "mock_helper.py"
+            # On the 3rd poll-state, flip active_window_task_id to another task right before nudge enters lock.
+            mock_helper.write_text(
+                f"""import json, sys
+from pathlib import Path
+log_p = Path({str(calls_log)!r})
+prev = log_p.read_text(encoding="utf-8").splitlines() if log_p.exists() else []
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+with log_p.open("a", encoding="utf-8") as fh:
+    fh.write(cmd + "\\n")
+if cmd == "poll-state":
+    poll_n = sum(1 for x in prev if x == "poll-state") + 1
+    if poll_n >= 3:
+        sp = Path({str(state_dir / "safety.json")!r})
+        d = json.loads(sp.read_text(encoding="utf-8")) if sp.exists() else {{}}
+        d["active_window_task_id"] = "other-task-hijacked"
+        sp.write_text(json.dumps(d), encoding="utf-8")
+    print(json.dumps({{"ok": True, "busy": False, "has_confirm_card": False, "chats_top": "My Chat", "text_tail": "paused"}}))
+else:
+    print(json.dumps({{"ok": True}}))
+""",
+                encoding="utf-8",
+            )
+            rp = target_dir / ".gemini-task" / "t-nudge" / "result.md"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rec = {"task_id": "t-nudge", "dir": str(target_dir), "result_path": str(rp), "mode": "file", "status": "running"}
+            gd.save_task_record(state_dir, "t-nudge", rec)
+            gd.set_active_window_task(state_dir, "t-nudge")
+
+            old_helper = os.environ.get("GEMINIDOCK_HELPER_BIN")
+            old_min = os.environ.get("GEMINIDOCK_MIN_TIMEOUT_SEC")
+            old_int = os.environ.get("GEMINIDOCK_MIN_SEND_INTERVAL_SEC")
+            os.environ["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            os.environ["GEMINIDOCK_MIN_TIMEOUT_SEC"] = "1.4"
+            os.environ["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+            try:
+                rc = gd._wait_for_completion(
+                    state_dir=state_dir,
+                    task_id="t-nudge",
+                    record=rec,
+                    result_path=rp,
+                    mode="file",
+                    timeout_min=0.01,
+                    poll_sec=0.05,
+                    max_nudge=1,
+                    emit_stdout=False,
+                )
+                self.assertEqual(rc, 124)
+                calls = calls_log.read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("dispatch", calls)
+                self.assertNotIn("stop", calls)
+            finally:
+                if old_helper is None:
+                    os.environ.pop("GEMINIDOCK_HELPER_BIN", None)
+                else:
+                    os.environ["GEMINIDOCK_HELPER_BIN"] = old_helper
+                if old_min is None:
+                    os.environ.pop("GEMINIDOCK_MIN_TIMEOUT_SEC", None)
+                else:
+                    os.environ["GEMINIDOCK_MIN_TIMEOUT_SEC"] = old_min
+                if old_int is None:
+                    os.environ.pop("GEMINIDOCK_MIN_SEND_INTERVAL_SEC", None)
+                else:
+                    os.environ["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = old_int
+
+    def test_followup_interrupt_terminates_watcher_stops_and_steers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "proj"
+            target_dir.mkdir()
+            calls_log = td_path / "steer_calls.log"
+            mock_helper = td_path / "mock_helper.py"
+            mock_helper.write_text(
+                f"""import json, sys
+from pathlib import Path
+with open({str(calls_log)!r}, "a", encoding="utf-8") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "poll-state":
+    print(json.dumps({{"ok": True, "busy": False, "has_confirm_card": False, "chats_top": "Steer Chat"}}))
+elif cmd == "stop":
+    print(json.dumps({{"ok": True, "stopped": True}}))
+elif cmd == "dispatch":
+    pf = Path(sys.argv[sys.argv.index("--prompt-file") + 1])
+    text = pf.read_text(encoding="utf-8")
+    assert "[STEER / INTERRUPT" in text
+    print(json.dumps({{"ok": True, "chats_top": "Steer Chat"}}))
+else:
+    print(json.dumps({{"ok": True}}))
+""",
+                encoding="utf-8",
+            )
+            rp = target_dir / ".gemini-task" / "t-steer" / "result.md"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            dummy_watcher = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                self.assertTrue(gd.is_pid_alive(dummy_watcher.pid))
+                gd.save_task_record(
+                    state_dir,
+                    "t-steer",
+                    {
+                        "task_id": "t-steer",
+                        "dir": str(target_dir),
+                        "result_path": str(rp),
+                        "mode": "file",
+                        "status": "running",
+                        "worker_pid": dummy_watcher.pid,
+                        "worker_token": "tok-old",
+                        "chat_title": "Steer Chat",
+                    },
+                )
+                env = os.environ.copy()
+                env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+                env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+                # Without --interrupt, running task rejects with code 18 and keeps old watcher alive.
+                r_no = subprocess.run(
+                    [sys.executable, str(ROOT / "geminidock_win.py"), "--state-dir", str(state_dir), "followup", "--task-id", "t-steer", "--text", "change plan", "--no-wait"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=15,
+                )
+                self.assertEqual(r_no.returncode, 18)
+                self.assertTrue(gd.is_pid_alive(dummy_watcher.pid))
+
+                # With --interrupt, old watcher is terminated, stop is invoked, and steering prompt is dispatched.
+                r_yes = subprocess.run(
+                    [sys.executable, str(ROOT / "geminidock_win.py"), "--state-dir", str(state_dir), "followup", "--task-id", "t-steer", "--text", "switch to vitest", "--interrupt", "--no-wait"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=20,
+                )
+                self.assertEqual(r_yes.returncode, 0, r_yes.stdout + r_yes.stderr)
+                dummy_watcher.wait(timeout=5)
+                self.assertFalse(gd.is_pid_alive(dummy_watcher.pid))
+                calls = calls_log.read_text(encoding="utf-8")
+                self.assertIn("stop", calls)
+                rec_after = gd.reconcile_and_load_task(state_dir, "t-steer")
+                self.assertEqual(rec_after.get("steered_count"), 1)
+                if rec_after.get("worker_pid"):
+                    gd.terminate_pid(int(rec_after["worker_pid"]))
+            finally:
+                if dummy_watcher.poll() is None:
+                    dummy_watcher.kill()
+                    dummy_watcher.wait(timeout=5)
+
+    def test_audit_quality_warnings_are_readonly_and_non_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            baseline = gd.capture_git_baseline(repo)
+            rp = repo / ".gemini-task" / "t-q" / "result.md"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text("改完了\nDONE\n", encoding="utf-8")
+
+            audit = gd.run_post_audit(
+                repo,
+                baseline,
+                allowed_files=["a.py"],
+                result_path=rp,
+                brief_text="请修改 a.py 并补齐单元测试",
+                mode="file",
+            )
+            # Mechanical fence still passes; quality_warnings are strictly advisory and never mutate result.md.
+            self.assertTrue(audit["passed"])
+            self.assertEqual(len(audit["quality_warnings"]), 3)
+            joined = "\n".join(audit["quality_warnings"])
+            self.assertIn("short", joined)
+            self.assertIn("no repository files were modified", joined)
+            self.assertIn("Brief requested tests", joined)
+            self.assertEqual(rp.read_text(encoding="utf-8"), "改完了\nDONE\n")
+
+    def test_helper_health_slow_warning_and_codex_setup_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            for _ in range(5):
+                gd.record_helper_metric(state_dir, "poll-state", 9500.0, True, False, 0)
+            h1 = gd.get_helper_health_summary(state_dir)
+            self.assertTrue(h1["slow_warning"])
+            self.assertGreater(h1["poll_median_ms"], 8000.0)
+
+            state_dir2 = td_path / "state2"
+            gd.record_helper_metric(state_dir2, "dispatch", 45000.0, False, True, 124)
+            gd.record_helper_metric(state_dir2, "dispatch", 45000.0, False, True, 124)
+            h2 = gd.get_helper_health_summary(state_dir2)
+            self.assertTrue(h2["slow_warning"])
+            self.assertEqual(h2["dispatch_timeout_streak"], 2)
+
+            # Test setup-agent.ps1 Codex TOML creation + idempotent update + backup + TOML validation
+            codex_toml = td_path / "codex_config.toml"
+            codex_toml.write_text('model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "node"\nargs = ["x.js"]\n', encoding="utf-8")
+            p1 = subprocess.run(
+                ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "setup-agent.ps1"), "-Agent", "codex", "-ConfigPath", str(codex_toml)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            self.assertTrue(Path(str(codex_toml) + ".bak").exists())
+            content1 = codex_toml.read_text(encoding="utf-8")
+            self.assertIn('[mcp_servers."geminidock-win"]', content1)
+            self.assertIn("[mcp_servers.other]", content1)
+
+            # Idempotent second run must not duplicate section
+            p2 = subprocess.run(
+                ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "setup-agent.ps1"), "-Agent", "codex", "-ConfigPath", str(codex_toml)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            content2 = codex_toml.read_text(encoding="utf-8")
+            self.assertEqual(content2.count('[mcp_servers."geminidock-win"]'), 1)
+
+            import tomllib
+            parsed = tomllib.loads(content2)
+            self.assertEqual(parsed["model"], "gpt-5")
+            self.assertIn("geminidock-win", parsed["mcp_servers"])
+            self.assertIn("other", parsed["mcp_servers"])
+            self.assertTrue(parsed["mcp_servers"]["geminidock-win"]["args"][0].endswith("mcp_server.py"))
+
+            # Verify -InstallSkill dry-run targets ~/.agents/skills/ and never ~/.gemini/config/skills/
+            p3 = subprocess.run(
+                ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "setup-agent.ps1"), "-Agent", "codex", "-DryRun", "-InstallSkill"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
+            self.assertIn(".agents\\skills\\geminidock-win\\SKILL.md", p3.stdout)
+            self.assertNotIn(".gemini\\config\\skills", p3.stdout)
 
 
 if __name__ == "__main__":

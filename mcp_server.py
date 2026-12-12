@@ -83,6 +83,10 @@ TOOLS = [
                     "type": "boolean",
                     "description": "可选：默认 false（同仓写码互斥防脏写）；仅在明确隔离不同文件或独立 worktree 时可设为 true",
                 },
+                "extend_on_progress": {
+                    "type": "boolean",
+                    "description": "可选：默认 false；设为 true 时若任务目录/result.md 持续有新产出，超时前最多自动延长至 2 倍",
+                },
                 "dry_run": {"type": "boolean", "description": "为 true 时仅校验后台填词与发送按钮点亮，绝不点击发送"},
             },
             "required": ["dir", "brief_text"],
@@ -107,6 +111,7 @@ TOOLS = [
                 "no_wait": {"type": "boolean", "description": "为 true 时提交并启动独立后台 Watcher 异步返回"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "description": "可选：搭配 no_wait=true 短等 0~25s"},
                 "force_current_chat": {"type": "boolean", "description": "为 true 时跳过原会话标题校验，直接发往当前窗口"},
+                "interrupt": {"type": "boolean", "description": "可选：默认 false；为 true 时先在后台点停止中断当前正在跑的生成，再立刻发出新的纠偏指令"},
                 "dry_run": {"type": "boolean", "description": "为 true 时不点击发送"},
             },
             "required": ["task_id", "text"],
@@ -392,6 +397,8 @@ def handle_tool_call(name: str, arguments: Dict[str, Any], request_id: Any = Non
                     cli_args.extend(["--allowed-file", s])
             if arguments.get("allow_concurrent_same_dir"):
                 cli_args.append("--allow-concurrent-same-dir")
+            if arguments.get("extend_on_progress"):
+                cli_args.append("--extend-on-progress")
             if arguments.get("dry_run"):
                 cli_args.append("--dry-run")
             cli_timeout = max(60.0, min(wait_seconds, 25.0) + 60.0) if no_wait else max(60.0, timeout_min * 60.0 + 60.0)
@@ -418,6 +425,8 @@ def handle_tool_call(name: str, arguments: Dict[str, Any], request_id: Any = Non
             cli_args.extend(["--wait-seconds", str(min(wait_seconds, 25.0))])
         if arguments.get("force_current_chat"):
             cli_args.append("--force-current-chat")
+        if arguments.get("interrupt"):
+            cli_args.append("--interrupt")
         if arguments.get("dry_run"):
             cli_args.append("--dry-run")
         cli_timeout = max(60.0, min(wait_seconds, 25.0) + 60.0) if no_wait else max(60.0, timeout_min * 60.0 + 60.0)
