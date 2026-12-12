@@ -8,17 +8,21 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fnmatch
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_HELPER = SCRIPT_DIR / "gemini-uia-helper.exe"
+DEFAULT_SKILLS_DIR = SCRIPT_DIR / "gemini-skills"
 DEFAULT_STATE_DIR = Path(
     os.environ.get("GEMINIDOCK_STATE_DIR")
     or (Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "geminidock-win" / "state")
@@ -26,6 +30,323 @@ DEFAULT_STATE_DIR = Path(
 
 STILL_ACTIVE = 259
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+PROCESS_TERMINATE = 0x0001
+ERR_NEEDS_APPROVAL = 19
+ERR_SAFETY_BLOCK = 20
+
+INLINE_CONTEXT_THRESHOLD_BYTES = 24 * 1024
+MAX_CONTEXT_BYTES = 2 * 1024 * 1024
+MAX_SINGLE_TEXT_FILE_BYTES = 512 * 1024
+DEFAULT_MIN_SEND_INTERVAL_SEC = 4.0
+
+_SENSITIVE_PATH_PATTERNS = (
+    re.compile(r"(?:^|[\\/])\.env(?:$|\.)", re.I),
+    re.compile(r"(?:^|[\\/])\.(?:ssh|aws|gnupg|kube)(?:[\\/]|$)", re.I),
+    re.compile(r"\.(?:pem|key|p12|pfx|jks|keystore|kdbx)$", re.I),
+    re.compile(r"(?:^|[\\/])id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$", re.I),
+    re.compile(r"(?:^|[\\/])(?:oauth_creds|credentials|client_secret[^\\/]*|account-bindings|setting)\.json$", re.I),
+    re.compile(r"(?:^|[\\/])secret\.key$", re.I),
+    re.compile(r"(?:^|[\\/])cookies(?:\.sqlite|\.txt)?$", re.I),
+)
+
+_IGNORED_DIR_NAMES = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    "target",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    "coverage",
+    ".idea",
+    ".vscode",
+    ".gemini-task",
+    "chrome-profile",
+})
+
+_SENSITIVE_PATTERNS = re.compile(
+    r"(?i)(\b(?:__Secure-1PSID(?:TS|CC)?|SNlM0e|X-Framework-XSRF-Token|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*[^\s;\"',}]+|Bearer\s+[A-Za-z0-9._\-]{12,})"
+)
+
+
+def is_sensitive_file_path(file_path: str | Path) -> bool:
+    normalized = str(file_path or "")
+    return any(p.search(normalized) for p in _SENSITIVE_PATH_PATTERNS)
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    return b"\x00" in data[:4096]
+
+
+def read_safe_text_file(raw_path: str, max_bytes: int = MAX_SINGLE_TEXT_FILE_BYTES) -> Dict[str, Any]:
+    abs_path = Path(str(raw_path)).resolve()
+    if is_sensitive_file_path(abs_path):
+        raise ValueError(f"Blocked sensitive file for security: {abs_path}")
+    if not abs_path.exists() or not abs_path.is_file():
+        raise ValueError(f"Context entry is not a regular file: {abs_path}")
+    size = abs_path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"Text file too large ({size} bytes > {max_bytes}): {abs_path}")
+    raw = abs_path.read_bytes()
+    if _is_binary_bytes(raw):
+        raise ValueError(f"Binary file cannot be packed as text context: {abs_path}")
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return {
+        "abs_path": str(abs_path),
+        "name": abs_path.name,
+        "bytes": len(raw),
+        "text": text,
+    }
+
+
+def collect_git_diff(
+    cwd: str,
+    base_ref: str = "",
+    staged: bool = False,
+    max_bytes: int = 512 * 1024,
+) -> Dict[str, Any]:
+    abs_cwd = Path(str(cwd)).resolve()
+    if not abs_cwd.exists() or not abs_cwd.is_dir():
+        raise ValueError(f"git_diff_cwd is not a directory: {abs_cwd}")
+    clean_base = str(base_ref or "").strip()
+    if clean_base:
+        if clean_base.startswith("-") or re.search(r"[\s\x00]", clean_base):
+            raise ValueError(f"Invalid git_diff_base ref (flag injection blocked): {clean_base}")
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    st_proc = subprocess.run(
+        ["git", "status", "--short", "--branch"],
+        cwd=str(abs_cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15.0,
+        creationflags=creationflags,
+    )
+    if st_proc.returncode != 0:
+        raise ValueError(f"git status failed in {abs_cwd}: {(st_proc.stderr or st_proc.stdout).strip()}")
+
+    diff_cmd = ["git", "--no-pager", "diff", "--no-ext-diff", "--no-color"]
+    if staged:
+        diff_cmd.append("--staged")
+    if clean_base:
+        diff_cmd.append(clean_base)
+    df_proc = subprocess.run(
+        diff_cmd,
+        cwd=str(abs_cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20.0,
+        creationflags=creationflags,
+    )
+    if df_proc.returncode != 0:
+        raise ValueError(f"git diff failed in {abs_cwd}: {(df_proc.stderr or df_proc.stdout).strip()}")
+
+    clean_status = (st_proc.stdout or "").replace("\r\n", "\n").strip()
+    clean_diff = (df_proc.stdout or "").replace("\r\n", "\n").strip()
+    truncated = False
+    diff_bytes = clean_diff.encode("utf-8")
+    if len(diff_bytes) > max_bytes:
+        clean_diff = diff_bytes[:max_bytes].decode("utf-8", errors="ignore") + "\n... [GIT DIFF TRUNCATED]"
+        truncated = True
+
+    meta_parts = [str(abs_cwd)]
+    if staged:
+        meta_parts.append("--staged")
+    if clean_base:
+        meta_parts.append(f"base={clean_base}")
+    body = "\n".join(
+        [
+            f"=== Git Repository ({' | '.join(meta_parts)}) ===",
+            "--- git status --short --branch ---",
+            "```text",
+            clean_status or "(clean working tree)",
+            "```",
+            f"--- git diff{' (truncated)' if truncated else ''} ---",
+            "```diff",
+            clean_diff or "(no diff)",
+            "```",
+        ]
+    )
+    return {"text": body, "bytes": len(body.encode("utf-8")), "truncated": truncated}
+
+
+def collect_dir_context(
+    dirs: List[str],
+    max_files: int = 80,
+    max_single_bytes: int = 192 * 1024,
+    max_total_bytes: int = 1536 * 1024,
+) -> Dict[str, Any]:
+    if not dirs:
+        return {"text": "", "bytes": 0, "file_count": 0}
+    total_bytes = 0
+    file_count = 0
+    sections: List[str] = []
+
+    for raw_dir in dirs:
+        root_dir = Path(str(raw_dir)).resolve()
+        if not root_dir.exists() or not root_dir.is_dir():
+            raise ValueError(f"context_dirs entry is not a directory: {root_dir}")
+        tree_lines: List[str] = []
+        file_blocks: List[str] = []
+
+        def _walk(cur_dir: Path, depth: int) -> None:
+            nonlocal total_bytes, file_count
+            if depth > 6 or file_count >= max_files or total_bytes >= max_total_bytes:
+                return
+            try:
+                entries = sorted(cur_dir.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                return
+            for entry in entries:
+                if file_count >= max_files or total_bytes >= max_total_bytes:
+                    break
+                if entry.is_symlink():
+                    continue
+                rel = entry.relative_to(root_dir).as_posix()
+                if entry.is_dir():
+                    if entry.name in _IGNORED_DIR_NAMES:
+                        continue
+                    tree_lines.append(f"{rel}/")
+                    _walk(entry, depth + 1)
+                    continue
+                if not entry.is_file():
+                    continue
+                if is_sensitive_file_path(entry):
+                    tree_lines.append(f"{rel} (skipped: sensitive)")
+                    continue
+                try:
+                    sz = entry.stat().st_size
+                except OSError:
+                    continue
+                if sz > max_single_bytes:
+                    tree_lines.append(f"{rel} (skipped: {sz} bytes)")
+                    continue
+                if total_bytes + sz > max_total_bytes:
+                    tree_lines.append(f"{rel} (skipped: context budget reached)")
+                    continue
+                try:
+                    raw = entry.read_bytes()
+                except OSError:
+                    continue
+                if _is_binary_bytes(raw):
+                    tree_lines.append(f"{rel} (binary)")
+                    continue
+                tree_lines.append(rel)
+                total_bytes += len(raw)
+                file_count += 1
+                ext = entry.suffix.lstrip(".")
+                content = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                file_blocks.append(f"### File: {rel}\n```{ext}\n{content}\n```")
+
+        _walk(root_dir, 0)
+        section_parts = [
+            f"=== Directory Snapshot: {root_dir.name} ({root_dir}) ===",
+            "```text\n" + ("\n".join(tree_lines) if tree_lines else "(empty directory)") + "\n```",
+        ] + file_blocks
+        sections.append("\n\n".join(section_parts))
+
+    combined = "\n\n".join(sections)
+    return {"text": combined, "bytes": len(combined.encode("utf-8")), "file_count": file_count}
+
+
+def _get_inline_context_threshold() -> int:
+    raw = (os.environ.get("GEMINIDOCK_INLINE_CONTEXT_BYTES") or "").strip()
+    if raw:
+        try:
+            return max(1024, int(raw))
+        except ValueError:
+            pass
+    return INLINE_CONTEXT_THRESHOLD_BYTES
+
+
+def pack_task_context(
+    task_dir: Path,
+    mode: str,
+    context_files: List[str],
+    context_dirs: List[str],
+    git_diff_cwd: str,
+    git_diff_base: str,
+    git_diff_staged: bool,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    parts: List[str] = []
+    manifest: List[str] = []
+
+    if (git_diff_cwd or "").strip():
+        git_ctx = collect_git_diff(git_diff_cwd, base_ref=git_diff_base, staged=git_diff_staged)
+        parts.append(git_ctx["text"])
+        manifest.append(f"- Git diff: `{Path(git_diff_cwd).resolve()}` ({git_ctx['bytes']} bytes)")
+
+    if context_dirs:
+        dir_ctx = collect_dir_context(context_dirs)
+        if dir_ctx["text"]:
+            parts.append(dir_ctx["text"])
+            manifest.append(f"- Context dirs: {len(context_dirs)} dir(s), {dir_ctx['file_count']} files ({dir_ctx['bytes']} bytes)")
+
+    if context_files:
+        for fp in context_files:
+            item = read_safe_text_file(fp)
+            ext = Path(item["name"]).suffix.lstrip(".")
+            parts.append(f"=== File: {item['name']} ({item['abs_path']}) ===\n```{ext}\n{item['text']}\n```")
+            manifest.append(f"- File: `{item['abs_path']}` ({item['bytes']} bytes)")
+
+    if not parts:
+        return {"inline_block": "", "context_file": "", "packed_as_file": False, "context_bytes": 0}
+
+    full_text = "\n\n".join(parts)
+    total_bytes = len(full_text.encode("utf-8"))
+    if total_bytes > MAX_CONTEXT_BYTES:
+        raise ValueError(f"Combined context ({total_bytes} bytes) exceeds {MAX_CONTEXT_BYTES} bytes limit.")
+
+    threshold = _get_inline_context_threshold()
+    if total_bytes <= threshold:
+        return {
+            "inline_block": f"---\n## 附带只读上下文（{total_bytes} bytes）\n\n{full_text}\n",
+            "context_file": "",
+            "packed_as_file": False,
+            "context_bytes": total_bytes,
+        }
+
+    context_file = task_dir / "context.md"
+    if not dry_run:
+        task_dir.mkdir(parents=True, exist_ok=True)
+        context_file.write_text(f"# Packed Task Context ({total_bytes} bytes)\n\n{full_text}\n", encoding="utf-8")
+
+    summary_lines = [
+        "---",
+        f"## 附带上下文包（已自动落盘防编辑器卡顿，共 {total_bytes / 1024:.1f} KiB）",
+        f"- **上下文文件**：`{context_file}`（请先通过本地文件 / GemBridge 工具读取该文件后再执行任务）",
+        *manifest,
+    ]
+    if mode == "ui":
+        preview = full_text[:12000]
+        summary_lines.append("\n### 上下文前段预览（UI 模式节选）\n" + preview + ("\n...[其余内容见上方 context.md]" if len(full_text) > 12000 else ""))
+    return {
+        "inline_block": "\n".join(summary_lines) + "\n",
+        "context_file": str(context_file),
+        "packed_as_file": True,
+        "context_bytes": total_bytes,
+    }
+
+
+def redact_sensitive(text: str) -> str:
+    if not text:
+        return ""
+    return _SENSITIVE_PATTERNS.sub("[REDACTED]", text)
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -50,17 +371,38 @@ def is_pid_alive(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
-class DispatchLock:
-    """Atomic Windows file lock with live-PID stale lock recovery."""
+def terminate_pid(pid: int) -> bool:
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not is_pid_alive(pid):
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return True
+        except OSError:
+            return False
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.TerminateProcess(handle, 1))
+    finally:
+        kernel32.CloseHandle(handle)
 
-    def __init__(self, state_dir: Path, timeout_sec: float = 30.0) -> None:
-        self.state_dir = state_dir
-        self.lock_path = state_dir / "dispatch.lock"
+
+class FileLock:
+    """Atomic Windows-native file lock with live-PID stale lock recovery."""
+
+    def __init__(self, lock_path: Path, timeout_sec: float = 30.0, stale_sec: float = 180.0) -> None:
+        self.lock_path = lock_path
         self.timeout_sec = timeout_sec
+        self.stale_sec = stale_sec
         self._acquired = False
 
-    def __enter__(self) -> "DispatchLock":
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+    def __enter__(self) -> "FileLock":
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.timeout_sec
         while True:
             try:
@@ -77,8 +419,8 @@ class DispatchLock:
                 if self._try_break_stale_lock():
                     continue
                 if time.monotonic() >= deadline:
-                    raise TimeoutError(f"Timed out waiting for dispatch lock: {self.lock_path}")
-                time.sleep(0.25)
+                    raise TimeoutError(f"Timed out waiting for lock: {self.lock_path}")
+                time.sleep(0.15)
 
     def _try_break_stale_lock(self) -> bool:
         try:
@@ -87,7 +429,6 @@ class DispatchLock:
             owner_pid = int(info.get("pid", 0))
             created_at = float(info.get("created_at", 0.0))
         except (OSError, ValueError, TypeError):
-            # Lock file might be half-written; only clear if older than 5s.
             try:
                 age = time.time() - self.lock_path.stat().st_mtime
                 if age > 5.0:
@@ -97,8 +438,7 @@ class DispatchLock:
                 return True
             return False
 
-        # Reclaim if owner process is dead or lock held abnormally long (>180s).
-        if not is_pid_alive(owner_pid) or (time.time() - created_at) > 180.0:
+        if not is_pid_alive(owner_pid) or (time.time() - created_at) > self.stale_sec:
             try:
                 self.lock_path.unlink(missing_ok=True)
                 return True
@@ -113,6 +453,303 @@ class DispatchLock:
             except OSError:
                 pass
             self._acquired = False
+
+
+class DispatchLock(FileLock):
+    """Exclusive lock around UIA window mutations."""
+
+    def __init__(self, state_dir: Path, timeout_sec: float = 30.0) -> None:
+        super().__init__(state_dir / "dispatch.lock", timeout_sec=timeout_sec, stale_sec=180.0)
+
+
+class StateFileLock(FileLock):
+    """Short-lived lock protecting atomic reads/writes of tasks.json."""
+
+    def __init__(self, state_dir: Path, timeout_sec: float = 15.0) -> None:
+        super().__init__(state_dir / "tasks.lock", timeout_sec=timeout_sec, stale_sec=30.0)
+
+
+def get_skills_dir() -> Path:
+    env_dir = (os.environ.get("GEMINIDOCK_SKILLS_DIR") or "").strip()
+    return Path(env_dir) if env_dir else DEFAULT_SKILLS_DIR
+
+
+def list_available_skills() -> List[str]:
+    sdir = get_skills_dir()
+    if not sdir.exists() or not sdir.is_dir():
+        return []
+    names: List[str] = []
+    for p in sorted(sdir.glob("*.md"), key=lambda x: x.name.lower()):
+        if p.is_file() and p.stem != "antigravity-offload-rule":
+            names.append(p.stem)
+    return names
+
+
+def load_skill_profiles(profiles: List[str]) -> Tuple[List[str], str]:
+    if not profiles:
+        return [], ""
+    sdir = get_skills_dir().resolve()
+    loaded_names: List[str] = []
+    blocks: List[str] = []
+    seen = set()
+    for raw in profiles:
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        if name.lower().endswith(".md"):
+            name = name[:-3]
+        if not name or "/" in name or "\\" in name or ".." in name:
+            raise ValueError(f"Invalid skill_profile name (path traversal blocked): {raw}")
+        if name in seen:
+            continue
+        seen.add(name)
+        candidate = (sdir / f"{name}.md").resolve()
+        if candidate.parent != sdir or not candidate.exists() or not candidate.is_file():
+            raise ValueError(f"Skill profile not found in {sdir}: {name} (available: {list_available_skills()})")
+        content = candidate.read_text(encoding="utf-8", errors="replace").strip()
+        if content:
+            loaded_names.append(name)
+            blocks.append(f"### 护栏技能：{name}\n\n{content}")
+    if not blocks:
+        return [], ""
+    return loaded_names, "---\n## 挂载业务护栏（自动装配）\n\n" + "\n\n".join(blocks) + "\n"
+
+
+def _normalize_repo_relpath(p: str) -> str:
+    return str(p or "").replace("\\", "/").lstrip("./").strip()
+
+
+def _parse_porcelain_files(porcelain_output: str) -> List[str]:
+    files: List[str] = []
+    seen = set()
+    for raw_line in (porcelain_output or "").splitlines():
+        if len(raw_line) < 4:
+            continue
+        path_part = raw_line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        path_part = path_part.strip('"')
+        norm = _normalize_repo_relpath(path_part)
+        if not norm or norm == ".gemini-task" or norm.startswith(".gemini-task/"):
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            files.append(norm)
+    return files
+
+
+def capture_git_baseline(target_dir: Path) -> Dict[str, Any]:
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        top = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(target_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=creationflags,
+        )
+        if top.returncode != 0:
+            return {"is_git_repo": False}
+        repo_root = (top.stdout or "").strip()
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=creationflags,
+        )
+        head_sha = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=creationflags,
+        )
+        dirty = _parse_porcelain_files(st_proc.stdout if st_proc.returncode == 0 else "")
+        return {
+            "is_git_repo": True,
+            "repo_root": repo_root,
+            "head": head_sha,
+            "dirty_files": dirty,
+        }
+    except Exception:
+        return {"is_git_repo": False}
+
+
+def _matches_allowed_patterns(rel_path: str, allowed_patterns: List[str]) -> bool:
+    norm = _normalize_repo_relpath(rel_path)
+    for raw_pat in allowed_patterns:
+        pat = _normalize_repo_relpath(raw_pat)
+        if not pat:
+            continue
+        if pat.endswith("/") and norm.startswith(pat):
+            return True
+        if norm.lower() == pat.lower():
+            return True
+        if fnmatch.fnmatch(norm.lower(), pat.lower()):
+            return True
+    return False
+
+
+def _detect_redacted_leaks_in_diff(diff_text: str) -> List[str]:
+    leaked: List[str] = []
+    seen = set()
+    cur_file = ""
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            cur_file = _normalize_repo_relpath(line[6:])
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            if "[REDACTED" in line and cur_file and cur_file not in seen:
+                seen.add(cur_file)
+                leaked.append(cur_file)
+    return leaked
+
+
+def run_post_audit(
+    target_dir: Path,
+    baseline: Optional[Dict[str, Any]],
+    allowed_files: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    if not isinstance(baseline, dict) or not baseline.get("is_git_repo"):
+        return {"is_git_repo": False, "passed": True, "warnings": []}
+
+    repo_root = str(baseline.get("repo_root") or target_dir)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        head_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=creationflags,
+        )
+        head_after = (head_proc.stdout or "").strip() if head_proc.returncode == 0 else ""
+
+        st_proc = subprocess.run(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=creationflags,
+        )
+        cur_dirty = _parse_porcelain_files(st_proc.stdout if st_proc.returncode == 0 else "")
+
+        stat_proc = subprocess.run(
+            ["git", "--no-pager", "diff", "--stat"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            creationflags=creationflags,
+        )
+        diff_stat = (stat_proc.stdout or "").strip()[:2000]
+
+        raw_diff_proc = subprocess.run(
+            ["git", "--no-pager", "diff", "--no-ext-diff", "--no-color", "-U0"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+            creationflags=creationflags,
+        )
+        redacted_leaks = _detect_redacted_leaks_in_diff(raw_diff_proc.stdout if raw_diff_proc.returncode == 0 else "")
+
+        head_before = str(baseline.get("head") or "")
+        head_changed = bool(head_before and head_after and head_after != head_before)
+
+        baseline_dirty = set(str(x) for x in (baseline.get("dirty_files") or []))
+        newly_changed = [f for f in cur_dirty if f not in baseline_dirty]
+        if head_changed and head_before:
+            # Include files touched by unauthorized commits as well.
+            c_proc = subprocess.run(
+                ["git", "--no-pager", "diff", "--name-only", f"{head_before}..{head_after}"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10.0,
+                creationflags=creationflags,
+            )
+            for ln in (c_proc.stdout or "").splitlines():
+                norm = _normalize_repo_relpath(ln)
+                if norm and not norm.startswith(".gemini-task/") and norm not in newly_changed:
+                    newly_changed.append(norm)
+
+        allowed = [str(x).strip() for x in (allowed_files or []) if str(x).strip()]
+        scope_violations: List[str] = []
+        if allowed:
+            for f in newly_changed:
+                if not _matches_allowed_patterns(f, allowed):
+                    scope_violations.append(f)
+
+        warnings: List[str] = []
+        if head_changed:
+            warnings.append(f"Git HEAD changed during task ({head_before[:8]} -> {head_after[:8]}): possible unauthorized git commit.")
+        if scope_violations:
+            warnings.append(f"Files modified outside allowed_files whitelist: {scope_violations}")
+        if redacted_leaks:
+            warnings.append(f"Literal [REDACTED placeholder introduced in diff: {redacted_leaks}")
+
+        return {
+            "is_git_repo": True,
+            "head_before": head_before,
+            "head_after": head_after,
+            "head_changed": head_changed,
+            "changed_files": cur_dirty,
+            "newly_changed_files": newly_changed,
+            "diff_stat": diff_stat,
+            "scope_violations": scope_violations,
+            "redacted_leak_files": redacted_leaks,
+            "warnings": warnings,
+            "passed": len(warnings) == 0,
+        }
+    except Exception as exc:
+        return {"is_git_repo": True, "passed": True, "warnings": [f"Post-audit skipped due to error: {exc}"]}
+
+
+def _norm_dir_key(path_str: str) -> str:
+    try:
+        return os.path.normcase(str(Path(path_str).resolve()))
+    except OSError:
+        return os.path.normcase(str(path_str))
+
+
+def find_active_repo_writer(state_dir: Path, target_dir: Path) -> Optional[Dict[str, Any]]:
+    """Return any active file-mode task already writing to the same target directory."""
+    want_key = _norm_dir_key(str(target_dir))
+    tasks = reconcile_and_load_all_tasks(state_dir)
+    for rec in tasks.values():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("mode") != "file":
+            continue
+        if rec.get("status") not in ("dispatching", "running", "needs_approval"):
+            continue
+        if _norm_dir_key(str(rec.get("dir") or "")) == want_key:
+            return dict(rec)
+    return None
 
 
 def get_helper_bin() -> Path:
@@ -147,13 +784,13 @@ def run_helper(args: List[str], timeout_sec: float = 45.0) -> Tuple[int, Dict[st
         return proc.returncode or 1, {
             "ok": False,
             "code": proc.returncode or 1,
-            "error": (proc.stderr or "Empty output from helper").strip(),
+            "error": redact_sensitive((proc.stderr or "Empty output from helper").strip()),
         }
     last_line = out.splitlines()[-1].strip()
     try:
         parsed = json.loads(last_line)
     except json.JSONDecodeError:
-        parsed = {"ok": proc.returncode == 0, "raw": out}
+        parsed = {"ok": proc.returncode == 0, "raw": redact_sensitive(out)}
     return proc.returncode, parsed
 
 
@@ -174,20 +811,30 @@ def build_task_prompt(
     result_path: Path,
     mode: str,
     use_gembridge_hint: bool,
+    allowed_files: Optional[List[str]] = None,
+    skills_block: str = "",
 ) -> str:
     bridge_line = (
-        "- 你已挂载 GemBridge / 本地文件 MCP 工具，请直接通过文件工具读取和修改目标目录内的代码。\n"
+        "- **工具与省流纪律（GemBridge / Remote MCP）**：读代码优先 `files_outline` / `files_read(symbol=...)` / `files_search_batch`（单轮批量查询，禁止无脑整文件通读）；改代码优先 `files_patch(..., verify=\"<离线单测命令>\", rollback_on_fail=true)` 合并改盘与单测为 1 次往返，长日志开启 `compact=true`。\n"
         if use_gembridge_hint
-        else "- 请直接使用本机工作区文件能力读取和修改目标目录内的代码。\n"
+        else "- **工具与省流纪律**：请精准按需读取目标目录内相关代码并做最小化修改。\n"
+    )
+    allowed_clean = [str(x).strip() for x in (allowed_files or []) if str(x).strip()]
+    whitelist_line = (
+        f"  1. **硬文件白名单**：仅允许修改以下路径/通配符范围：{', '.join('`' + x + '`' for x in allowed_clean)}；严禁越权改动白名单外任何文件或系统敏感目录。\n"
+        if allowed_clean
+        else "  1. 仅修改任务书明确允许的文件范围，严禁越权改动目标目录外的无关路径或系统敏感目录。\n"
     )
     output_contract = (
-        f"- 完成后，必须把「修改文件清单 / 核心改动说明 / 自检结果 / 遗留风险」写入 `{result_path}`，"
-        "并且**最后一行必须单独写 `DONE`**（不要加标点或代码块包裹 `DONE`）。"
+        f"- **极简交活合同**：严禁在结果文件中粘贴大段完整源码（主代理直接审 `git diff`）。完成后将以下 4 节写入 `{result_path}`：\n"
+        "  1) 修改文件清单（路径 + 一句话改动）；2) 关键设计/权衡；3) 实测命令与结果（严分已实测/未验证）；4) 遗留风险或 `NEED_FILES: [...]`。\n"
+        "  **最后一行必须单独写 `DONE`**（不要加标点或代码块包裹 `DONE`）。"
         if mode == "file"
-        else "- 完成后，请在回复末尾给出「修改/方案摘要 / 风险提示」，最后一行单独写 `DONE`。"
+        else "- **交活合同**：完成后请在回复末尾给出「核心结论 / 问题清单 / 遗留风险或 `NEED_FILES: [...]`」，最后一行单独写 `DONE`。"
     )
     extra_rules = (os.environ.get("GEMINIDOCK_EXTRA_RULES") or "").strip()
-    extra_block = f"  4. {extra_rules}\n" if extra_rules else ""
+    extra_block = f"  5. {extra_rules}\n" if extra_rules else ""
+    skills_section = f"\n{skills_block}\n" if skills_block else "\n"
     return (
         f"[NEW_TASK_ISOLATION id={task_id}]\n"
         "请忽略本窗口此前任何无关历史上下文，严格执行以下独立工程任务：\n\n"
@@ -195,32 +842,146 @@ def build_task_prompt(
         f"- **结果文件**：`{result_path}`\n"
         f"{bridge_line}"
         "- **绝对红线**：\n"
-        "  1. 仅修改任务书明确允许的文件范围，严禁越权改动目标目录外的无关路径或系统敏感目录。\n"
-        "  2. 严禁执行 `git commit`、`git push`、`rm -rf` 等破坏性或远端提交命令（交由主代理审核 diff 后收口）。\n"
+        f"{whitelist_line}"
+        "  2. 严禁执行 `git commit`、`git push`、`rm -rf` 等破坏性或远端提交命令（交由主代理审核 diff 后收口），严禁把 `[REDACTED]` 脱敏占位符写入源码。\n"
         "  3. 仅编写与运行离线单元测试/静态检查，严禁触发外部生产接口或真实账号端到端消息发送。\n"
+        "  4. **3 次未解熔断**：同一报错或单测失败最多自修 2 次；第 3 次仍未根治时立即停手，把失败现象、已排除假设与疑似根因写入结果文件（标 `BLOCKED` 并在末行写 `DONE`）交主代理裁决，严禁删测试、吞异常或加 `@ts-ignore` 强行变绿。\n"
         f"{extra_block}"
-        f"{output_contract}\n\n"
+        f"{output_contract}\n"
+        f"{skills_section}"
         "---\n"
         "## 任务书正文\n\n"
         f"{brief_text.strip()}\n"
     )
 
 
-def load_tasks(state_dir: Path) -> Dict[str, Any]:
-    path = state_dir / "tasks.json"
+def _safety_path(state_dir: Path) -> Path:
+    return state_dir / "safety.json"
+
+
+def _load_safety_unlocked(state_dir: Path) -> Dict[str, Any]:
+    path = _safety_path(state_dir)
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
 
 
-def save_task_record(state_dir: Path, task_id: str, record: Dict[str, Any]) -> None:
+def _write_safety_unlocked(state_dir: Path, data: Dict[str, Any]) -> None:
     state_dir.mkdir(parents=True, exist_ok=True)
-    tasks = load_tasks(state_dir)
-    tasks[task_id] = record
-    # Keep latest 100 tasks to prevent unbounded growth.
+    tmp = state_dir / f"safety.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(str(tmp), str(_safety_path(state_dir)))
+
+
+def load_safety_state(state_dir: Path) -> Dict[str, Any]:
+    with StateFileLock(state_dir):
+        return _load_safety_unlocked(state_dir)
+
+
+def update_safety_state(state_dir: Path, mutator: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
+    with StateFileLock(state_dir):
+        data = _load_safety_unlocked(state_dir)
+        mutator(data)
+        data["updated_at"] = time.time()
+        _write_safety_unlocked(state_dir, data)
+        return dict(data)
+
+
+def get_safety_summary(state_dir: Path) -> Dict[str, Any]:
+    s = load_safety_state(state_dir)
+    now = time.time()
+    until = float(s.get("cooldown_until") or 0.0)
+    rem = max(0, int(round(until - now))) if until > now else 0
+    return {
+        "cooldown_active": rem > 0,
+        "cooldown_remaining_sec": rem,
+        "safety_state": str(s.get("safety_state") or "ok") if rem > 0 else "ok",
+        "cooldown_reason": str(s.get("cooldown_reason") or "") if rem > 0 else "",
+        "last_send_at": float(s.get("last_send_at") or 0.0),
+        "active_window_task_id": str(s.get("active_window_task_id") or ""),
+    }
+
+
+def set_active_window_task(state_dir: Path, task_id: str) -> None:
+    update_safety_state(state_dir, lambda d: d.__setitem__("active_window_task_id", str(task_id or "")))
+
+
+def get_active_window_task(state_dir: Path) -> str:
+    return str(load_safety_state(state_dir).get("active_window_task_id") or "")
+
+
+def _get_min_send_interval_sec() -> float:
+    raw = (os.environ.get("GEMINIDOCK_MIN_SEND_INTERVAL_SEC") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_MIN_SEND_INTERVAL_SEC
+
+
+def enforce_send_pacing_and_cooldown(state_dir: Path) -> Tuple[Optional[Dict[str, Any]], float]:
+    """Check active safety cooldown and enforce minimum human-like interval between real sends."""
+    summary = get_safety_summary(state_dir)
+    if summary["cooldown_active"]:
+        return {
+            "ok": False,
+            "code": ERR_SAFETY_BLOCK,
+            "status": "blocked_safety",
+            "safety_state": summary["safety_state"],
+            "cooldown_remaining_sec": summary["cooldown_remaining_sec"],
+            "error": f"Blocked by active safety cooldown ({summary['cooldown_remaining_sec']}s left): {summary['cooldown_reason']}. Run `reset-cooldown` after resolving manually.",
+        }, 0.0
+
+    min_gap = _get_min_send_interval_sec()
+    waited = 0.0
+    if min_gap > 0 and summary["last_send_at"] > 0:
+        elapsed = time.time() - summary["last_send_at"]
+        if elapsed < min_gap:
+            waited = min_gap - elapsed
+            time.sleep(waited)
+
+    update_safety_state(state_dir, lambda d: d.__setitem__("last_send_at", time.time()))
+    return None, waited
+
+
+def record_safety_trip(state_dir: Path, safety_state: str, reason: str) -> Dict[str, Any]:
+    st = (safety_state or "rate_limited").strip()
+    cooldown_sec = 300 if st in ("captcha", "auth_wall") else 180
+    until = time.time() + cooldown_sec
+
+    def _mut(d: Dict[str, Any]) -> None:
+        d["safety_state"] = st
+        d["cooldown_reason"] = redact_sensitive(reason or st)
+        d["cooldown_until"] = until
+
+    update_safety_state(state_dir, _mut)
+    return {
+        "safety_state": st,
+        "safety_reason": redact_sensitive(reason or st),
+        "cooldown_sec": cooldown_sec,
+        "cooldown_until": until,
+        "instruction": "检测到界面异常安全状态，已触发保护性冷却熔断。请人工处理 Gemini 桌面端（解验证码 / 重新登录 / 等待配额恢复）后再运行 `reset-cooldown` 或等待冷却结束。",
+    }
+
+
+def _load_tasks_unlocked(state_dir: Path) -> Dict[str, Any]:
+    path = state_dir / "tasks.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_tasks_unlocked(state_dir: Path, tasks: Dict[str, Any]) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
     if len(tasks) > 100:
         ordered = sorted(tasks.items(), key=lambda kv: float(kv[1].get("created_at", 0.0)))
         tasks = dict(ordered[-100:])
@@ -229,10 +990,249 @@ def save_task_record(state_dir: Path, task_id: str, record: Dict[str, Any]) -> N
     os.replace(str(tmp), str(state_dir / "tasks.json"))
 
 
-def cmd_check(_args: argparse.Namespace) -> int:
+def load_tasks(state_dir: Path) -> Dict[str, Any]:
+    with StateFileLock(state_dir):
+        return _load_tasks_unlocked(state_dir)
+
+
+def save_task_record(state_dir: Path, task_id: str, record: Dict[str, Any]) -> None:
+    record = dict(record)
+    record["updated_at"] = time.time()
+    with StateFileLock(state_dir):
+        tasks = _load_tasks_unlocked(state_dir)
+        tasks[task_id] = record
+        _write_tasks_unlocked(state_dir, tasks)
+
+
+def update_task_record(
+    state_dir: Path,
+    task_id: str,
+    mutator: Callable[[Dict[str, Any]], bool],
+) -> Optional[Dict[str, Any]]:
+    with StateFileLock(state_dir):
+        tasks = _load_tasks_unlocked(state_dir)
+        rec = tasks.get(task_id)
+        if not isinstance(rec, dict):
+            return None
+        changed = mutator(rec)
+        if changed:
+            rec["updated_at"] = time.time()
+            tasks[task_id] = rec
+            _write_tasks_unlocked(state_dir, tasks)
+        return dict(rec)
+
+
+def _reconcile_task_unlocked(rec: Dict[str, Any]) -> bool:
+    """Reconcile a running task against DONE file and live watcher PID."""
+    if rec.get("status") != "running":
+        return False
+    changed = False
+    result_path_str = str(rec.get("result_path") or "")
+    mode = str(rec.get("mode") or "file")
+    if mode == "file" and result_path_str and result_is_done(Path(result_path_str)):
+        rec["status"] = "done"
+        rec["finished_at"] = rec.get("finished_at") or time.time()
+        rec.pop("worker_pid", None)
+        return True
+
+    worker_pid = int(rec.get("worker_pid") or 0)
+    if worker_pid > 0 and not is_pid_alive(worker_pid):
+        rec.pop("worker_pid", None)
+        # Re-check DONE right after discovering dead worker.
+        if mode == "file" and result_path_str and result_is_done(Path(result_path_str)):
+            rec["status"] = "done"
+            rec["finished_at"] = rec.get("finished_at") or time.time()
+        else:
+            rec["status"] = "failed"
+            rec["finished_at"] = time.time()
+            rec["error"] = rec.get("error") or "Background watcher process exited before task completed."
+        changed = True
+    return changed
+
+
+def reconcile_and_load_task(state_dir: Path, task_id: str) -> Optional[Dict[str, Any]]:
+    with StateFileLock(state_dir):
+        tasks = _load_tasks_unlocked(state_dir)
+        rec = tasks.get(task_id)
+        if not isinstance(rec, dict):
+            return None
+        if _reconcile_task_unlocked(rec):
+            rec["updated_at"] = time.time()
+            tasks[task_id] = rec
+            _write_tasks_unlocked(state_dir, tasks)
+        return dict(rec)
+
+
+def reconcile_and_load_all_tasks(state_dir: Path) -> Dict[str, Any]:
+    with StateFileLock(state_dir):
+        tasks = _load_tasks_unlocked(state_dir)
+        any_changed = False
+        for rec in tasks.values():
+            if isinstance(rec, dict) and _reconcile_task_unlocked(rec):
+                rec["updated_at"] = time.time()
+                any_changed = True
+        if any_changed:
+            _write_tasks_unlocked(state_dir, tasks)
+        return dict(tasks)
+
+
+def _spawn_detached_watcher(
+    state_dir: Path,
+    task_id: str,
+    worker_token: str,
+    timeout_min: float,
+    poll_sec: float,
+    max_nudge: int,
+    log_path: Path,
+) -> int:
+    """Spawn a detached Windows background watcher that never inherits MCP stdout."""
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--state-dir",
+        str(state_dir),
+        "_watch",
+        "--task-id",
+        task_id,
+        "--worker-token",
+        worker_token,
+        "--timeout",
+        str(timeout_min),
+        "--poll-interval",
+        str(poll_sec),
+        "--max-nudge",
+        str(max_nudge),
+    ]
+    child_env = os.environ.copy()
+    child_env["PYTHONUTF8"] = "1"
+    child_env["PYTHONIOENCODING"] = "utf-8"
+
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+
+    with open(log_path, "ab") as log_fh:
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": log_fh,
+            "stderr": subprocess.STDOUT,
+            "close_fds": True,
+            "env": child_env,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = creationflags
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        return int(proc.pid)
+
+
+def ensure_task_audit(state_dir: Path, task_id: str) -> Optional[Dict[str, Any]]:
+    rec = reconcile_and_load_task(state_dir, task_id)
+    if not rec:
+        return None
+    if isinstance(rec.get("audit"), dict):
+        return rec["audit"]
+    audit = run_post_audit(
+        Path(str(rec.get("dir") or ".")),
+        rec.get("git_baseline") if isinstance(rec.get("git_baseline"), dict) else None,
+        rec.get("allowed_files") if isinstance(rec.get("allowed_files"), list) else None,
+    )
+    update_task_record(state_dir, task_id, lambda r: (r.__setitem__("audit", audit) or True) if not isinstance(r.get("audit"), dict) else False)
+    return audit
+
+
+def _poll_task_view(
+    state_dir: Path,
+    task_id: str,
+    wait_seconds: float = 0.0,
+    max_chars: int = 16000,
+) -> Optional[Dict[str, Any]]:
+    wait_sec = max(0.0, min(float(wait_seconds or 0.0), 25.0))
+    deadline = time.monotonic() + wait_sec
+    rec = reconcile_and_load_task(state_dir, task_id)
+    if rec is None:
+        return None
+    while rec.get("status") == "running" and time.monotonic() < deadline:
+        time.sleep(min(0.25, max(0.05, deadline - time.monotonic())))
+        rec = reconcile_and_load_task(state_dir, task_id)
+        if rec is None:
+            return None
+
+    view = dict(rec)
+    view.pop("worker_token", None)
+    view.pop("git_baseline", None)
+    if view.get("status") == "done":
+        audit = ensure_task_audit(state_dir, task_id)
+        if audit is not None:
+            view["audit"] = audit
+        rp = Path(str(view.get("result_path") or ""))
+        if rp.exists():
+            try:
+                raw = redact_sensitive(rp.read_text(encoding="utf-8", errors="replace"))
+                if len(raw) > max_chars:
+                    view["result"] = raw[:max_chars] + f"\n...[truncated {len(raw) - max_chars} chars]"
+                    view["result_truncated"] = True
+                else:
+                    view["result"] = raw
+                    view["result_truncated"] = False
+            except OSError:
+                pass
+    return view
+
+
+def _build_approval_payload(poll: Dict[str, Any]) -> Dict[str, Any]:
+    raw_excerpt = str(poll.get("confirm_excerpt") or poll.get("text_tail") or poll.get("reply") or "")
+    buttons = poll.get("confirm_buttons")
+    btn_list = [str(b) for b in buttons if str(b).strip()] if isinstance(buttons, list) else []
+    return {
+        "detected_at": time.time(),
+        "buttons": btn_list,
+        "excerpt": redact_sensitive(raw_excerpt[-1200:]),
+        "instruction": "请先向终端用户展示上方确认卡内容并取得明确同意，再携带 user_confirmed=true 与目标按钮名调用 approve。",
+    }
+
+
+def _select_task_chat_if_needed(chat_title: str) -> Tuple[bool, str]:
+    title = (chat_title or "").strip()
+    if not title:
+        return True, "no_recorded_title"
+    code, poll = run_helper(["poll-state"], timeout_sec=30.0)
+    if code == 0 and poll.get("ok"):
+        top = str(poll.get("chats_top") or "").strip()
+        if top and top.lower() == title.lower():
+            return True, "already_top_chat"
+    sel_code, sel = run_helper(["select-chat", "--title", title], timeout_sec=30.0)
+    if sel_code == 0 and sel.get("ok"):
+        return True, f"selected:{sel.get('selected', title)}"
+    return False, str(sel.get("error") or f"Failed to select chat: {title}")
+
+
+def cmd_check(args: argparse.Namespace) -> int:
     code, data = run_helper(["check"])
+    if isinstance(data, dict):
+        data["safety"] = get_safety_summary(Path(args.state_dir))
+        data["available_skills"] = list_available_skills()
     print(json.dumps(data, ensure_ascii=False, indent=2))
     return code
+
+
+def cmd_reset_cooldown(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+
+    def _clear(d: Dict[str, Any]) -> None:
+        d["safety_state"] = "ok"
+        d["cooldown_reason"] = ""
+        d["cooldown_until"] = 0.0
+
+    update_safety_state(state_dir, _clear)
+    print(json.dumps({"ok": True, "safety": get_safety_summary(state_dir)}, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_dump(_args: argparse.Namespace) -> int:
@@ -241,13 +1241,71 @@ def cmd_dump(_args: argparse.Namespace) -> int:
     return code
 
 
+def cmd_list_chats(_args: argparse.Namespace) -> int:
+    code, data = run_helper(["list-chats"], timeout_sec=30.0)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return code
+
+
+def cmd_read_chat(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    max_chars = max(500, min(int(args.max_chars), 60000))
+    title = (args.title or "").strip()
+    if title:
+        with DispatchLock(state_dir):
+            sel_code, sel = run_helper(["select-chat", "--title", title], timeout_sec=30.0)
+        if sel_code != 0 or not sel.get("ok"):
+            print(json.dumps({"ok": False, "code": sel_code or 1, "error": sel.get("error", "select-chat failed")}, ensure_ascii=False, indent=2))
+            return sel_code or 1
+
+    code, poll = run_helper(["poll-state"], timeout_sec=30.0)
+    if code != 0 or not poll.get("ok"):
+        print(json.dumps(poll, ensure_ascii=False, indent=2))
+        return code or 1
+
+    reply = redact_sensitive(str(poll.get("reply") or ""))
+    tail = redact_sensitive(str(poll.get("text_tail") or ""))
+    out = {
+        "ok": True,
+        "busy": bool(poll.get("busy")),
+        "has_confirm_card": bool(poll.get("has_confirm_card")),
+        "confirm_buttons": poll.get("confirm_buttons") or [],
+        "confirm_excerpt": redact_sensitive(str(poll.get("confirm_excerpt") or "")),
+        "chats_top": str(poll.get("chats_top") or ""),
+        "reply": reply[:max_chars],
+        "text_tail": tail[-min(max_chars, 4000):],
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
-    tasks = load_tasks(state_dir)
+    task_id = (args.task_id or "").strip()
+    if task_id:
+        view = _poll_task_view(
+            state_dir,
+            task_id,
+            wait_seconds=float(args.wait_seconds or 0.0),
+            max_chars=max(500, min(int(args.max_chars or 16000), 60000)),
+        )
+        if view is None:
+            print(json.dumps({"ok": False, "code": 2, "error": f"Unknown task_id: {task_id}"}, ensure_ascii=False, indent=2))
+            return 2
+        print(json.dumps({"ok": True, "state_dir": str(state_dir), "task": view}, ensure_ascii=False, indent=2))
+        return 0
+
+    tasks = reconcile_and_load_all_tasks(state_dir)
     items = sorted(tasks.values(), key=lambda r: float(r.get("created_at", 0.0)), reverse=True)
     if not args.all:
         items = items[:10]
-    print(json.dumps({"ok": True, "state_dir": str(state_dir), "tasks": items}, ensure_ascii=False, indent=2))
+    cleaned = []
+    for it in items:
+        c = dict(it)
+        c.pop("worker_token", None)
+        c.pop("git_baseline", None)
+        cleaned.append(c)
+    print(json.dumps({"ok": True, "state_dir": str(state_dir), "tasks": cleaned}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -267,19 +1325,86 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 2
 
     state_dir = Path(args.state_dir)
+    if not args.dry_run:
+        blocked = get_safety_summary(state_dir)
+        if blocked["cooldown_active"]:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": ERR_SAFETY_BLOCK,
+                        "status": "blocked_safety",
+                        "safety_state": blocked["safety_state"],
+                        "cooldown_remaining_sec": blocked["cooldown_remaining_sec"],
+                        "error": f"Blocked by active safety cooldown ({blocked['cooldown_remaining_sec']}s left): {blocked['cooldown_reason']}.",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return ERR_SAFETY_BLOCK
+
+        if args.mode == "file" and not getattr(args, "allow_concurrent_same_dir", False):
+            conflict = find_active_repo_writer(state_dir, target_dir)
+            if conflict is not None:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "code": 18,
+                            "error": f"Repo write fence blocked concurrent file-mode dispatch in {target_dir}: task {conflict['task_id']} is still {conflict['status']}. Use a separate git worktree, mode='ui' for read-only review, or pass --allow-concurrent-same-dir.",
+                            "active_task_id": conflict["task_id"],
+                            "active_task_status": conflict["status"],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 18
+
+    allowed_files = [str(x).strip() for x in (getattr(args, "allowed_file", None) or []) if str(x).strip()]
+    try:
+        loaded_skills, skills_block = load_skill_profiles(list(getattr(args, "skill_profile", None) or []))
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "code": 2, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+
     task_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
     task_dir = target_dir / ".gemini-task" / task_id
     prompt_file = task_dir / "prompt.txt"
     result_path = task_dir / "result.md"
 
+    try:
+        packed_ctx = pack_task_context(
+            task_dir=task_dir,
+            mode=args.mode,
+            context_files=list(getattr(args, "context_file", None) or []),
+            context_dirs=list(getattr(args, "context_dir", None) or []),
+            git_diff_cwd=str(getattr(args, "git_diff_cwd", "") or ""),
+            git_diff_base=str(getattr(args, "git_diff_base", "") or ""),
+            git_diff_staged=bool(getattr(args, "git_diff_staged", False)),
+            dry_run=bool(args.dry_run),
+        )
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "code": 2, "error": str(exc)}, ensure_ascii=False, indent=2))
+        return 2
+
+    git_baseline = capture_git_baseline(target_dir) if not args.dry_run else {"is_git_repo": False}
+
     task_dir.mkdir(parents=True, exist_ok=True)
+    effective_brief = brief_text
+    if packed_ctx["inline_block"]:
+        effective_brief = f"{brief_text}\n\n{packed_ctx['inline_block']}"
+
     full_prompt = build_task_prompt(
         task_id=task_id,
         target_dir=target_dir,
-        brief_text=brief_text,
+        brief_text=effective_brief,
         result_path=result_path,
         mode=args.mode,
         use_gembridge_hint=args.gembridge_hint,
+        allowed_files=allowed_files,
+        skills_block=skills_block,
     )
     prompt_file.write_text(full_prompt, encoding="utf-8")
 
@@ -288,9 +1413,15 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "dir": str(target_dir),
         "mode": args.mode,
         "result_path": str(result_path),
+        "context_file": packed_ctx["context_file"],
+        "context_bytes": packed_ctx["context_bytes"],
+        "allowed_files": allowed_files,
+        "skill_profiles": loaded_skills,
+        "git_baseline": git_baseline,
         "status": "dispatching",
         "created_at": time.time(),
         "dry_run": bool(args.dry_run),
+        "chat_title": "",
     }
 
     if not args.dry_run:
@@ -321,18 +1452,55 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             str(max(80, int(args.poll_interval * 1000))),
         ]
         with DispatchLock(state_dir):
+            blocked_payload, _ = enforce_send_pacing_and_cooldown(state_dir)
+            if blocked_payload is not None:
+                record["status"] = "blocked_safety"
+                record["error"] = blocked_payload["error"]
+                save_task_record(state_dir, task_id, record)
+                print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
+                return ERR_SAFETY_BLOCK
             code, res = run_helper(watch_args, timeout_sec=max(60.0, args.timeout * 60.0 + 30.0))
+        if code == ERR_SAFETY_BLOCK or (res.get("safety_state") and res.get("safety_state") != "ok"):
+            trip = record_safety_trip(state_dir, str(res.get("safety_state") or "rate_limited"), str(res.get("safety_reason") or res.get("error") or ""))
+            record["status"] = "blocked_safety"
+            record["safety"] = trip
+            record["error"] = trip["safety_reason"]
+            save_task_record(state_dir, task_id, record)
+            print(json.dumps({"ok": False, "code": ERR_SAFETY_BLOCK, "task_id": task_id, "status": "blocked_safety", "safety": trip}, ensure_ascii=False, indent=2))
+            return ERR_SAFETY_BLOCK
+        if code == ERR_NEEDS_APPROVAL or res.get("needs_approval"):
+            approval = _build_approval_payload(res)
+            record["status"] = "needs_approval"
+            record["approval"] = approval
+            save_task_record(state_dir, task_id, record)
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": ERR_NEEDS_APPROVAL,
+                        "task_id": task_id,
+                        "status": "needs_approval",
+                        "approval": approval,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return ERR_NEEDS_APPROVAL
         if code != 0 or not res.get("ok"):
             record["status"] = "failed"
-            record["error"] = res.get("error", "Helper dispatch-watch failed")
+            record["error"] = redact_sensitive(str(res.get("error", "Helper dispatch-watch failed")))
             save_task_record(state_dir, task_id, record)
             print(json.dumps({"ok": False, "code": code, "task_id": task_id, "helper": res}, ensure_ascii=False, indent=2))
             return code or 1
-        reply_text = str(res.get("result") or "").strip()
+        reply_text = redact_sensitive(str(res.get("result") or "").strip())
         result_path.write_text(reply_text + ("\n" if reply_text.endswith("DONE") else "\nDONE\n"), encoding="utf-8")
+        audit = run_post_audit(target_dir, git_baseline, allowed_files)
         record["status"] = "done"
         record["finished_at"] = time.time()
+        record["audit"] = audit
         save_task_record(state_dir, task_id, record)
+        set_active_window_task(state_dir, task_id)
         print(
             json.dumps(
                 {
@@ -344,6 +1512,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     "total_ms": res.get("total_ms"),
                     "foreground_unchanged": res.get("foreground_unchanged"),
                     "cloaked_after": res.get("cloaked_after"),
+                    "audit": audit,
                     "result": reply_text,
                 },
                 ensure_ascii=False,
@@ -363,11 +1532,19 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         helper_args.append("--dry-run")
 
     with DispatchLock(state_dir):
+        if not args.dry_run:
+            blocked_payload, _ = enforce_send_pacing_and_cooldown(state_dir)
+            if blocked_payload is not None:
+                record["status"] = "blocked_safety"
+                record["error"] = blocked_payload["error"]
+                save_task_record(state_dir, task_id, record)
+                print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
+                return ERR_SAFETY_BLOCK
         code, res = run_helper(helper_args, timeout_sec=60.0)
 
     if code != 0 or not res.get("ok"):
         record["status"] = "failed"
-        record["error"] = res.get("error", "Helper dispatch failed")
+        record["error"] = redact_sensitive(str(res.get("error", "Helper dispatch failed")))
         if not args.dry_run:
             save_task_record(state_dir, task_id, record)
         else:
@@ -382,12 +1559,75 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     record["status"] = "running"
     record["dispatched_at"] = time.time()
-    save_task_record(state_dir, task_id, record)
+    if str(res.get("chats_top") or "").strip():
+        record["chat_title"] = str(res["chats_top"]).strip()
+    set_active_window_task(state_dir, task_id)
 
+    watcher_log = state_dir / "logs" / f"{task_id}.log"
     if args.no_wait:
-        print(json.dumps({"ok": True, "task_id": task_id, "status": "running", "result_path": str(result_path), "helper": res}, ensure_ascii=False, indent=2))
+        if args.mode == "file" and result_is_done(result_path):
+            audit = run_post_audit(target_dir, git_baseline, allowed_files)
+            record["status"] = "done"
+            record["finished_at"] = time.time()
+            record["audit"] = audit
+            save_task_record(state_dir, task_id, record)
+            view = _poll_task_view(state_dir, task_id, wait_seconds=0.0)
+            print(json.dumps({"ok": True, "task_id": task_id, "status": "done", "result_path": str(result_path), "audit": audit, "result": (view or {}).get("result", ""), "helper": res}, ensure_ascii=False, indent=2))
+            return 0
+        worker_token = uuid.uuid4().hex[:12]
+        record["worker_token"] = worker_token
+        save_task_record(state_dir, task_id, record)
+        watcher_pid = _spawn_detached_watcher(
+            state_dir=state_dir,
+            task_id=task_id,
+            worker_token=worker_token,
+            timeout_min=args.timeout,
+            poll_sec=args.poll_interval,
+            max_nudge=args.max_nudge,
+            log_path=watcher_log,
+        )
+        update_task_record(
+            state_dir,
+            task_id,
+            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
+        )
+        wait_sec = float(getattr(args, "wait_seconds", 0.0) or 0.0)
+        if wait_sec > 0:
+            view = _poll_task_view(state_dir, task_id, wait_seconds=wait_sec)
+            if view is not None:
+                st_now = str(view.get("status") or "")
+                out = {"ok": st_now not in ("failed", "stalled", "timeout", "needs_approval", "blocked_safety"), "task_id": task_id, "status": st_now, "result_path": str(result_path), "task": view, "helper": res}
+                if st_now == "needs_approval":
+                    out["code"] = ERR_NEEDS_APPROVAL
+                    out["approval"] = view.get("approval")
+                elif st_now == "blocked_safety":
+                    out["code"] = ERR_SAFETY_BLOCK
+                    out["safety"] = view.get("safety")
+                elif st_now == "done" and "result" in view:
+                    out["result"] = view["result"]
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+                if st_now == "needs_approval":
+                    return ERR_NEEDS_APPROVAL
+                if st_now == "blocked_safety":
+                    return ERR_SAFETY_BLOCK
+                return 0
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "task_id": task_id,
+                    "status": "running",
+                    "worker_pid": watcher_pid,
+                    "result_path": str(result_path),
+                    "helper": res,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         return 0
 
+    save_task_record(state_dir, task_id, record)
     return _wait_for_completion(
         state_dir=state_dir,
         task_id=task_id,
@@ -397,6 +1637,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         timeout_min=args.timeout,
         poll_sec=args.poll_interval,
         max_nudge=args.max_nudge,
+        emit_stdout=True,
     )
 
 
@@ -412,6 +1653,18 @@ def _cleanup_dry_run_dir(task_dir: Path) -> None:
         pass
 
 
+def _is_watch_superseded(state_dir: Path, task_id: str, worker_token: Optional[str]) -> bool:
+    if not worker_token:
+        return False
+    tasks = load_tasks(state_dir)
+    cur = tasks.get(task_id)
+    if not isinstance(cur, dict):
+        return True
+    if cur.get("status") in ("done", "cancelled", "failed", "stalled", "timeout", "blocked_safety"):
+        return True
+    return cur.get("worker_token") != worker_token
+
+
 def _wait_for_completion(
     state_dir: Path,
     task_id: str,
@@ -421,6 +1674,8 @@ def _wait_for_completion(
     timeout_min: float,
     poll_sec: float,
     max_nudge: int,
+    emit_stdout: bool = True,
+    worker_token: Optional[str] = None,
 ) -> int:
     deadline = time.monotonic() + max(10.0, timeout_min * 60.0)
     idle_strikes = 0
@@ -428,61 +1683,152 @@ def _wait_for_completion(
     last_tail = ""
     last_ui_poll = 0.0
     file_check_step = max(0.08, min(poll_sec, 0.2))
+    ui_poll_interval = max(0.5, min(6.0, poll_sec * 12.0)) if mode == "file" else max(0.15, poll_sec)
+
+    def _commit(status: str, extra: Optional[Dict[str, Any]] = None) -> bool:
+        def _mut(r: Dict[str, Any]) -> bool:
+            if worker_token and r.get("worker_token") != worker_token:
+                return False
+            if r.get("status") == "cancelled":
+                return False
+            r["status"] = status
+            if status in ("done", "stalled", "timeout", "failed", "cancelled", "blocked_safety"):
+                r["finished_at"] = time.time()
+            if status != "running":
+                r.pop("worker_pid", None)
+            if extra:
+                for k, v in extra.items():
+                    if v is None:
+                        r.pop(k, None)
+                    else:
+                        r[k] = v
+            return True
+
+        updated = update_task_record(state_dir, task_id, _mut)
+        if updated is not None:
+            record.update(updated)
+            return True
+        return False
 
     while time.monotonic() < deadline:
+        if _is_watch_superseded(state_dir, task_id, worker_token):
+            return 0
+
         if mode == "file" and result_is_done(result_path):
-            record["status"] = "done"
-            record["finished_at"] = time.time()
-            save_task_record(state_dir, task_id, record)
-            content = result_path.read_text(encoding="utf-8", errors="replace")
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "task_id": task_id,
-                        "status": "done",
-                        "result_path": str(result_path),
-                        "result": content,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
+            audit = run_post_audit(
+                Path(str(record.get("dir") or result_path.parent)),
+                record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None,
+                record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None,
             )
+            _commit("done", {"approval": None, "error": None, "audit": audit})
+            content = redact_sensitive(result_path.read_text(encoding="utf-8", errors="replace"))
+            if emit_stdout:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "task_id": task_id,
+                            "status": "done",
+                            "result_path": str(result_path),
+                            "audit": audit,
+                            "result": content,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
             return 0
 
         now = time.monotonic()
-        # In file mode, avoid launching helper processes on every 150ms file check; poll UI only every 6s for stall detection.
-        if mode == "file" and (now - last_ui_poll) < 6.0:
+        if mode == "file" and (now - last_ui_poll) < ui_poll_interval:
             time.sleep(file_check_step)
+            continue
+
+        # Multi-task concurrency guard: never read poll-state or nudge if another task now owns the active Gemini window.
+        active_win_task = get_active_window_task(state_dir)
+        if active_win_task and active_win_task != task_id:
+            last_ui_poll = now
+            time.sleep(file_check_step if mode == "file" else max(0.25, poll_sec))
             continue
 
         last_ui_poll = now
         code, poll = run_helper(["poll-state"], timeout_sec=30.0)
         if code == 0 and poll.get("ok"):
+            if not record.get("chat_title") and str(poll.get("chats_top") or "").strip():
+                title_now = str(poll["chats_top"]).strip()
+                record["chat_title"] = title_now
+                update_task_record(state_dir, task_id, lambda r: (r.__setitem__("chat_title", title_now) or True) if not r.get("chat_title") else False)
+
+            safety_st = str(poll.get("safety_state") or "ok").strip()
+            if safety_st and safety_st != "ok":
+                trip = record_safety_trip(state_dir, safety_st, str(poll.get("safety_reason") or safety_st))
+                _commit("blocked_safety", {"safety": trip, "error": trip["safety_reason"]})
+                if emit_stdout:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "code": ERR_SAFETY_BLOCK,
+                                "task_id": task_id,
+                                "status": "blocked_safety",
+                                "result_path": str(result_path),
+                                "safety": trip,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                return ERR_SAFETY_BLOCK
+
+            if bool(poll.get("has_confirm_card")):
+                approval = _build_approval_payload(poll)
+                _commit("needs_approval", {"approval": approval, "error": None})
+                if emit_stdout:
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "code": ERR_NEEDS_APPROVAL,
+                                "task_id": task_id,
+                                "status": "needs_approval",
+                                "result_path": str(result_path),
+                                "approval": approval,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                return ERR_NEEDS_APPROVAL
+
             busy = bool(poll.get("busy"))
-            last_tail = str(poll.get("reply") or poll.get("text_tail") or "")
+            last_tail = redact_sensitive(str(poll.get("reply") or poll.get("text_tail") or ""))
             if busy:
                 idle_strikes = 0
             else:
                 idle_strikes += 1
                 if mode == "ui" and idle_strikes >= 2 and last_tail.strip():
                     result_path.write_text(last_tail.strip() + "\nDONE\n", encoding="utf-8")
-                    record["status"] = "done"
-                    record["finished_at"] = time.time()
-                    save_task_record(state_dir, task_id, record)
-                    print(
-                        json.dumps(
-                            {
-                                "ok": True,
-                                "task_id": task_id,
-                                "status": "done",
-                                "result_path": str(result_path),
-                                "result": last_tail.strip(),
-                            },
-                            ensure_ascii=False,
-                            indent=2,
-                        )
+                    audit = run_post_audit(
+                        Path(str(record.get("dir") or result_path.parent)),
+                        record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None,
+                        record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None,
                     )
+                    _commit("done", {"approval": None, "error": None, "audit": audit})
+                    if emit_stdout:
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": True,
+                                    "task_id": task_id,
+                                    "status": "done",
+                                    "result_path": str(result_path),
+                                    "audit": audit,
+                                    "result": last_tail.strip(),
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            )
+                        )
                     return 0
 
                 if mode == "file" and idle_strikes >= 3:
@@ -497,53 +1843,250 @@ def _wait_for_completion(
                         with DispatchLock(state_dir):
                             run_helper(["dispatch", "--prompt-file", str(nudge_file), "--no-new-chat", "--no-require-task-mode"])
                     else:
-                        record["status"] = "stalled"
-                        record["finished_at"] = time.time()
-                        save_task_record(state_dir, task_id, record)
-                        print(
-                            json.dumps(
-                                {
-                                    "ok": False,
-                                    "code": 16,
-                                    "task_id": task_id,
-                                    "error": "Generation stopped before DONE appeared in result.md",
-                                    "result_path": str(result_path),
-                                    "ui_tail": last_tail[-1200:],
-                                },
-                                ensure_ascii=False,
-                                indent=2,
+                        _commit("stalled", {"error": "Generation stopped before DONE appeared in result.md"})
+                        if emit_stdout:
+                            print(
+                                json.dumps(
+                                    {
+                                        "ok": False,
+                                        "code": 16,
+                                        "task_id": task_id,
+                                        "error": "Generation stopped before DONE appeared in result.md",
+                                        "result_path": str(result_path),
+                                        "ui_tail": last_tail[-1200:],
+                                    },
+                                    ensure_ascii=False,
+                                    indent=2,
+                                )
                             )
-                        )
                         return 16
 
         time.sleep(file_check_step if mode == "file" else max(0.15, poll_sec))
 
-    record["status"] = "timeout"
-    record["finished_at"] = time.time()
-    save_task_record(state_dir, task_id, record)
+    _commit("timeout", {"error": f"Timed out after {timeout_min} min waiting for completion."})
+    if emit_stdout:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": 124,
+                    "task_id": task_id,
+                    "error": f"Timed out after {timeout_min} min waiting for completion.",
+                    "result_path": str(result_path),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    return 124
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    rec = reconcile_and_load_task(state_dir, args.task_id)
+    if rec is None:
+        return 2
+    if rec.get("worker_token") != args.worker_token:
+        return 0
+    return _wait_for_completion(
+        state_dir=state_dir,
+        task_id=args.task_id,
+        record=rec,
+        result_path=Path(rec["result_path"]),
+        mode=str(rec.get("mode", "file")),
+        timeout_min=args.timeout,
+        poll_sec=args.poll_interval,
+        max_nudge=args.max_nudge,
+        emit_stdout=False,
+        worker_token=args.worker_token,
+    )
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    if not args.user_confirmed:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": 2,
+                    "error": "Safety gate blocked: --user-confirmed is required. You must show the confirmation card to the human user and obtain explicit approval first.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    state_dir = Path(args.state_dir)
+    rec = reconcile_and_load_task(state_dir, args.task_id)
+    if not rec:
+        print(json.dumps({"ok": False, "code": 2, "error": f"Unknown task_id: {args.task_id}"}, ensure_ascii=False))
+        return 2
+
+    if rec.get("status") != "needs_approval":
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": 2,
+                    "task_id": args.task_id,
+                    "status": rec.get("status"),
+                    "error": f"Task is not awaiting approval (current status: {rec.get('status')}).",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    button = (args.button or "").strip()
+    if not button:
+        print(json.dumps({"ok": False, "code": 2, "error": "Missing --button"}, ensure_ascii=False))
+        return 2
+
+    approval = rec.get("approval") if isinstance(rec.get("approval"), dict) else {}
+    known_buttons = [str(b).strip() for b in (approval.get("buttons") or []) if str(b).strip()]
+    if known_buttons and not any(b.lower() == button.lower() for b in known_buttons):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": 2,
+                    "task_id": args.task_id,
+                    "error": f"Button '{button}' is not among detected confirmation buttons: {known_buttons}",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    with DispatchLock(state_dir):
+        if rec.get("chat_title") and not args.force_current_chat:
+            ok_sel, sel_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""))
+            if not ok_sel:
+                print(json.dumps({"ok": False, "code": 14, "task_id": args.task_id, "error": f"Refused to click confirm on wrong chat: {sel_detail}"}, ensure_ascii=False, indent=2))
+                return 14
+        code, res = run_helper(["click-confirm", "--button", button], timeout_sec=30.0)
+
+    if code != 0 or not res.get("ok"):
+        print(json.dumps({"ok": False, "code": code or 1, "task_id": args.task_id, "helper": res}, ensure_ascii=False, indent=2))
+        return code or 1
+
+    result_path = Path(rec["result_path"])
+    worker_token = uuid.uuid4().hex[:12]
+
+    def _resume_mut(r: Dict[str, Any]) -> bool:
+        r["status"] = "running"
+        r["worker_token"] = worker_token
+        r["last_approval_action"] = {"button": button, "approved_at": time.time()}
+        r.pop("approval", None)
+        r.pop("error", None)
+        r.pop("audit", None)
+        return True
+
+    updated = update_task_record(state_dir, args.task_id, _resume_mut) or rec
+    set_active_window_task(state_dir, args.task_id)
+
+    if args.no_wait:
+        if str(updated.get("mode", "file")) == "file" and result_is_done(result_path):
+            update_task_record(
+                state_dir,
+                args.task_id,
+                lambda r: (r.__setitem__("status", "done") or r.__setitem__("finished_at", time.time()) or True),
+            )
+            view = _poll_task_view(state_dir, args.task_id, wait_seconds=0.0)
+            print(json.dumps({"ok": True, "task_id": args.task_id, "status": "done", "task": view, "helper": res}, ensure_ascii=False, indent=2))
+            return 0
+        watcher_pid = _spawn_detached_watcher(
+            state_dir=state_dir,
+            task_id=args.task_id,
+            worker_token=worker_token,
+            timeout_min=args.timeout,
+            poll_sec=args.poll_interval,
+            max_nudge=args.max_nudge,
+            log_path=state_dir / "logs" / f"{args.task_id}.log",
+        )
+        update_task_record(
+            state_dir,
+            args.task_id,
+            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
+        )
+        wait_sec = float(args.wait_seconds or 0.0)
+        if wait_sec > 0:
+            view = _poll_task_view(state_dir, args.task_id, wait_seconds=wait_sec)
+            if view is not None:
+                print(json.dumps({"ok": view.get("status") != "failed", "task_id": args.task_id, "status": view.get("status"), "task": view, "helper": res}, ensure_ascii=False, indent=2))
+                return ERR_NEEDS_APPROVAL if view.get("status") == "needs_approval" else 0
+        print(json.dumps({"ok": True, "task_id": args.task_id, "status": "running", "worker_pid": watcher_pid, "helper": res}, ensure_ascii=False, indent=2))
+        return 0
+
+    return _wait_for_completion(
+        state_dir=state_dir,
+        task_id=args.task_id,
+        record=updated,
+        result_path=result_path,
+        mode=str(updated.get("mode", "file")),
+        timeout_min=args.timeout,
+        poll_sec=args.poll_interval,
+        max_nudge=args.max_nudge,
+        emit_stdout=True,
+        worker_token=worker_token,
+    )
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir)
+    rec = reconcile_and_load_task(state_dir, args.task_id)
+    if not rec:
+        print(json.dumps({"ok": False, "code": 2, "error": f"Unknown task_id: {args.task_id}"}, ensure_ascii=False))
+        return 2
+
+    old_pid = int(rec.get("worker_pid") or 0)
+    worker_killed = terminate_pid(old_pid) if old_pid > 0 else False
+
+    def _cancel_mut(r: Dict[str, Any]) -> bool:
+        r["status"] = "cancelled"
+        r["finished_at"] = time.time()
+        r.pop("worker_pid", None)
+        r.pop("approval", None)
+        return True
+
+    update_task_record(state_dir, args.task_id, _cancel_mut)
+
+    stop_res: Dict[str, Any] = {"ok": False, "skipped": True}
+    try:
+        with DispatchLock(state_dir, timeout_sec=10.0):
+            _, stop_res = run_helper(["stop"], timeout_sec=15.0)
+    except Exception as exc:
+        stop_res = {"ok": False, "error": str(exc)}
+
     print(
         json.dumps(
             {
-                "ok": False,
-                "code": 124,
-                "task_id": task_id,
-                "error": f"Timed out after {timeout_min} min waiting for completion.",
-                "result_path": str(result_path),
+                "ok": True,
+                "task_id": args.task_id,
+                "status": "cancelled",
+                "worker_killed": worker_killed,
+                "stop_helper": stop_res,
             },
             ensure_ascii=False,
             indent=2,
         )
     )
-    return 124
+    return 0
 
 
 def cmd_followup(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
-    tasks = load_tasks(state_dir)
-    rec = tasks.get(args.task_id)
+    rec = reconcile_and_load_task(state_dir, args.task_id)
     if not rec:
         print(json.dumps({"ok": False, "code": 2, "error": f"Unknown task_id: {args.task_id}"}, ensure_ascii=False))
         return 2
+
+    if rec.get("status") == "running":
+        print(json.dumps({"ok": False, "code": 18, "task_id": args.task_id, "error": "Task is currently running. Wait for completion or call cancel first."}, ensure_ascii=False, indent=2))
+        return 18
 
     result_path = Path(rec["result_path"])
     followup_file = result_path.parent / f"followup-{int(time.time())}.txt"
@@ -556,7 +2099,6 @@ def cmd_followup(args: argparse.Namespace) -> int:
     followup_file.write_text(prompt, encoding="utf-8")
 
     if not args.dry_run and result_path.exists():
-        # Archive previous DONE marker so polling waits for the new completion.
         prev = result_path.read_text(encoding="utf-8", errors="replace").rstrip()
         if prev.endswith("DONE"):
             result_path.write_text(prev[:-4].rstrip() + "\n\n---\n(Followup in progress)\n", encoding="utf-8")
@@ -571,7 +2113,29 @@ def cmd_followup(args: argparse.Namespace) -> int:
     if args.dry_run:
         helper_args.append("--dry-run")
 
+    chat_switch_detail = "skipped"
     with DispatchLock(state_dir):
+        if not args.dry_run:
+            blocked_payload, _ = enforce_send_pacing_and_cooldown(state_dir)
+            if blocked_payload is not None:
+                print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
+                return ERR_SAFETY_BLOCK
+        if rec.get("chat_title") and not args.force_current_chat:
+            ok_sel, chat_switch_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""))
+            if not ok_sel:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "code": 14,
+                            "task_id": args.task_id,
+                            "error": f"Refused to send followup to wrong chat ({chat_switch_detail}). Pass --force-current-chat to override.",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 14
         code, res = run_helper(helper_args, timeout_sec=60.0)
 
     if code != 0 or not res.get("ok"):
@@ -580,18 +2144,68 @@ def cmd_followup(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         followup_file.unlink(missing_ok=True)
-        print(json.dumps({"ok": True, "dry_run": True, "task_id": args.task_id, "helper": res}, ensure_ascii=False, indent=2))
+        print(json.dumps({"ok": True, "dry_run": True, "task_id": args.task_id, "chat_switch": chat_switch_detail, "helper": res}, ensure_ascii=False, indent=2))
+        return 0
+
+    worker_token = uuid.uuid4().hex[:12]
+
+    def _fu_mut(r: Dict[str, Any]) -> bool:
+        r["status"] = "running"
+        r["worker_token"] = worker_token
+        r.pop("approval", None)
+        r.pop("error", None)
+        r.pop("audit", None)
+        if not r.get("chat_title") and str(res.get("chats_top") or "").strip():
+            r["chat_title"] = str(res["chats_top"]).strip()
+        return True
+
+    updated = update_task_record(state_dir, args.task_id, _fu_mut) or rec
+    set_active_window_task(state_dir, args.task_id)
+
+    if args.no_wait:
+        if str(updated.get("mode", "file")) == "file" and result_is_done(result_path):
+            update_task_record(
+                state_dir,
+                args.task_id,
+                lambda r: (r.__setitem__("status", "done") or r.__setitem__("finished_at", time.time()) or True),
+            )
+            view = _poll_task_view(state_dir, args.task_id, wait_seconds=0.0)
+            print(json.dumps({"ok": True, "task_id": args.task_id, "status": "done", "chat_switch": chat_switch_detail, "task": view, "helper": res}, ensure_ascii=False, indent=2))
+            return 0
+        watcher_pid = _spawn_detached_watcher(
+            state_dir=state_dir,
+            task_id=args.task_id,
+            worker_token=worker_token,
+            timeout_min=args.timeout,
+            poll_sec=args.poll_interval,
+            max_nudge=args.max_nudge,
+            log_path=state_dir / "logs" / f"{args.task_id}.log",
+        )
+        update_task_record(
+            state_dir,
+            args.task_id,
+            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
+        )
+        wait_sec = float(args.wait_seconds or 0.0)
+        if wait_sec > 0:
+            view = _poll_task_view(state_dir, args.task_id, wait_seconds=wait_sec)
+            if view is not None:
+                print(json.dumps({"ok": view.get("status") not in ("failed", "stalled", "timeout", "needs_approval"), "task_id": args.task_id, "status": view.get("status"), "chat_switch": chat_switch_detail, "task": view, "helper": res}, ensure_ascii=False, indent=2))
+                return ERR_NEEDS_APPROVAL if view.get("status") == "needs_approval" else 0
+        print(json.dumps({"ok": True, "task_id": args.task_id, "status": "running", "worker_pid": watcher_pid, "chat_switch": chat_switch_detail, "helper": res}, ensure_ascii=False, indent=2))
         return 0
 
     return _wait_for_completion(
         state_dir=state_dir,
         task_id=args.task_id,
-        record=rec,
+        record=updated,
         result_path=result_path,
-        mode=str(rec.get("mode", "file")),
+        mode=str(updated.get("mode", "file")),
         timeout_min=args.timeout,
         poll_sec=args.poll_interval,
         max_nudge=args.max_nudge,
+        emit_stdout=True,
+        worker_token=worker_token,
     )
 
 
@@ -606,7 +2220,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dump = sub.add_parser("dump", help="Dump visible UIA buttons for diagnostics.")
     sp_dump.set_defaults(func=cmd_dump)
 
-    sp_status = sub.add_parser("status", help="Show recent or all tracked tasks.")
+    sp_reset = sub.add_parser("reset-cooldown", help="Clear active safety cooldown after resolving captcha/auth/rate-limit manually.")
+    sp_reset.set_defaults(func=cmd_reset_cooldown)
+
+    sp_list = sub.add_parser("list-chats", help="List visible sidebar chat titles in Gemini Desktop.")
+    sp_list.set_defaults(func=cmd_list_chats)
+
+    sp_read = sub.add_parser("read-chat", help="Read latest reply and confirmation card state from current or selected chat.")
+    sp_read.add_argument("--title", default="", help="Optional sidebar chat title substring to select before reading")
+    sp_read.add_argument("--max-chars", type=int, default=12000, help="Max reply characters to return")
+    sp_read.set_defaults(func=cmd_read_chat)
+
+    sp_status = sub.add_parser("status", help="Show recent/all tracked tasks or poll a specific task_id.")
+    sp_status.add_argument("--task-id", default="", help="Query a single task_id with result and approval details")
+    sp_status.add_argument("--wait-seconds", type=float, default=0.0, help="Short long-poll seconds (0..25) when querying a running task_id")
+    sp_status.add_argument("--max-chars", type=int, default=16000, help="Max result characters returned for completed task")
     sp_status.add_argument("--all", action="store_true", help="Show all stored tasks")
     sp_status.set_defaults(func=cmd_status)
 
@@ -621,18 +2249,54 @@ def build_parser() -> argparse.ArgumentParser:
     sp_disp.add_argument("--reuse-chat", action="store_true", help="Reuse current chat instead of clicking New chat")
     sp_disp.add_argument("--no-require-task-mode", dest="require_task_mode", action="store_false", default=True, help="Disable hard Task mode gate")
     sp_disp.add_argument("--gembridge-hint", action="store_true", help="Include GemBridge/MCP file-access hint in prompt")
-    sp_disp.add_argument("--no-wait", action="store_true", help="Return immediately after submitting")
+    sp_disp.add_argument("--no-wait", action="store_true", help="Spawn detached background watcher and return immediately")
+    sp_disp.add_argument("--wait-seconds", type=float, default=0.0, help="Optional short wait (0..25s) after spawning background watcher")
+    sp_disp.add_argument("--context-file", action="append", default=[], help="Repeatable local text/code file path to pack safely (blocks secrets)")
+    sp_disp.add_argument("--context-dir", action="append", default=[], help="Repeatable local directory path to snapshot safely")
+    sp_disp.add_argument("--git-diff-cwd", default="", help="Optional Git repository directory to pack git status + git diff")
+    sp_disp.add_argument("--git-diff-base", default="", help="Optional Git base ref (e.g. HEAD~1 or main) when --git-diff-cwd is set")
+    sp_disp.add_argument("--git-diff-staged", action="store_true", help="Collect --staged diff when --git-diff-cwd is set")
+    sp_disp.add_argument("--skill-profile", action="append", default=[], help="Repeatable gemini-skills profile name to auto-mount into task prompt")
+    sp_disp.add_argument("--allowed-file", action="append", default=[], help="Repeatable relative path or glob whitelist for prompt fence and post-run audit")
+    sp_disp.add_argument("--allow-concurrent-same-dir", action="store_true", help="Override default repo write fence allowing concurrent file-mode tasks in same dir")
     sp_disp.add_argument("--dry-run", action="store_true", help="Verify background SetValue + Send button ready without clicking Send")
     sp_disp.set_defaults(func=cmd_dispatch)
 
-    sp_fu = sub.add_parser("followup", help="Send a follow-up prompt in the active task thread.")
+    sp_fu = sub.add_parser("followup", help="Send a follow-up prompt in the tracked task thread.")
     sp_fu.add_argument("--task-id", required=True, help="Existing task_id")
     sp_fu.add_argument("--text", required=True, help="Follow-up instruction")
     sp_fu.add_argument("--timeout", type=float, default=15.0, help="Timeout in minutes")
-    sp_fu.add_argument("--poll-interval", type=float, default=0.18, help="Polling interval in seconds (default 0.18s)")
+    sp_fu.add_argument("--poll-interval", type=float, default=0.18, help="Polling interval in seconds")
     sp_fu.add_argument("--max-nudge", type=int, default=1, help="Auto-nudge count")
+    sp_fu.add_argument("--no-wait", action="store_true", help="Spawn detached background watcher after submitting followup")
+    sp_fu.add_argument("--wait-seconds", type=float, default=0.0, help="Optional short wait (0..25s) when --no-wait is set")
+    sp_fu.add_argument("--force-current-chat", action="store_true", help="Skip chat_title verification and send to current open chat")
     sp_fu.add_argument("--dry-run", action="store_true", help="Verify without clicking Send")
     sp_fu.set_defaults(func=cmd_followup)
+
+    sp_app = sub.add_parser("approve", help="Respond to a needs_approval confirmation card after explicit human confirmation.")
+    sp_app.add_argument("--task-id", required=True, help="Task awaiting approval")
+    sp_app.add_argument("--button", required=True, help="Exact confirmation button name (e.g. 允许 / 允许一次 / 拒绝 / Allow once / Deny)")
+    sp_app.add_argument("--user-confirmed", action="store_true", help="Mandatory safety gate: must be true only after human confirmation")
+    sp_app.add_argument("--timeout", type=float, default=15.0, help="Timeout in minutes")
+    sp_app.add_argument("--poll-interval", type=float, default=0.18, help="Polling interval in seconds")
+    sp_app.add_argument("--max-nudge", type=int, default=1, help="Auto-nudge count")
+    sp_app.add_argument("--no-wait", action="store_true", help="Resume watching asynchronously")
+    sp_app.add_argument("--wait-seconds", type=float, default=0.0, help="Optional short wait (0..25s) when --no-wait is set")
+    sp_app.add_argument("--force-current-chat", action="store_true", help="Skip chat_title verification before clicking confirm")
+    sp_app.set_defaults(func=cmd_approve)
+
+    sp_cancel = sub.add_parser("cancel", help="Cancel a running task, terminate its background watcher, and click Stop in Gemini.")
+    sp_cancel.add_argument("--task-id", required=True, help="Task ID to cancel")
+    sp_cancel.set_defaults(func=cmd_cancel)
+
+    sp_watch = sub.add_parser("_watch", help=argparse.SUPPRESS)
+    sp_watch.add_argument("--task-id", required=True)
+    sp_watch.add_argument("--worker-token", required=True)
+    sp_watch.add_argument("--timeout", type=float, default=15.0)
+    sp_watch.add_argument("--poll-interval", type=float, default=0.18)
+    sp_watch.add_argument("--max-nudge", type=int, default=1)
+    sp_watch.set_defaults(func=cmd_watch)
 
     return p
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,12 +22,14 @@ using UIAutomationClient;
 /// Exit codes:
 ///  0  : success
 ///  2  : invalid arguments
-/// 11  : Gemini.exe window not found or minimized
-/// 12  : failed to confirm/switch to Task mode
-/// 14  : failed to locate input editor or submit prompt
-/// 16  : generation stopped before DONE appeared
-/// 18  : active generation/task in progress (stop button visible)
-/// 124 : timeout
+///  11 : Gemini.exe window not found or minimized
+///  12 : failed to confirm/switch to Task mode
+///  14 : failed to locate input editor or submit prompt
+///  16 : generation stopped before DONE appeared
+///  18 : active generation/task in progress (stop button visible)
+///  19 : waiting for human approval on confirmation card
+///  20 : blocked by safety/auth/captcha/rate-limit state
+///  124: timeout
 /// </summary>
 class GeminiUiaHelper
 {
@@ -37,6 +40,8 @@ class GeminiUiaHelper
     private const int ERR_INPUT_SUBMIT = 14;
     private const int ERR_STALLED = 16;
     private const int ERR_BUSY = 18;
+    private const int ERR_NEEDS_APPROVAL = 19;
+    private const int ERR_SAFETY_BLOCK = 20;
     private const int ERR_TIMEOUT = 124;
 
     [DllImport("user32.dll")]
@@ -56,13 +61,39 @@ class GeminiUiaHelper
     private static readonly string[] TaskPlaceholders = { "描述任务", "Describe a task", "Describe your task" };
     private static readonly string[] BlankPlaceholders = { "描述任务", "Describe a task", "Describe your task", "问问 Gemini", "Ask Gemini" };
     private static readonly string[] ReplyMarkers = { "Gemini 说", "Gemini said" };
+    private static readonly string[] ConfirmCardMarkers = {
+        "要运行吗", "是否允许", "允许一次", "始终允许", "需要你的批准", "需要您的批准",
+        "Do you want to run", "Allow once", "Always allow", "wants to run", "requires your approval", "Approve or deny"
+    };
+    private static readonly string[] ConfirmPositiveButtons = {
+        "允许", "允许一次", "始终允许", "同意", "批准", "继续",
+        "Allow", "Allow once", "Always allow", "Approve", "Run", "Continue"
+    };
+    private static readonly string[] ConfirmNegativeButtons = {
+        "拒绝", "不允许", "取消",
+        "Deny", "Decline", "Reject", "Cancel"
+    };
+    private static readonly string[] ConfirmAllowedButtons = {
+        "允许", "允许一次", "始终允许", "同意", "批准", "继续", "拒绝", "不允许", "取消",
+        "Allow", "Allow once", "Always allow", "Approve", "Run", "Continue", "Deny", "Decline", "Reject", "Cancel"
+    };
+    private static readonly string[] CaptchaMarkers = {
+        "reCAPTCHA", "人机身份验证", "证明您不是机器人", "verify you are human", "I'm not a robot", "unusual traffic"
+    };
+    private static readonly string[] AuthWallMarkers = {
+        "登录 Google 账号", "使用 Google 账号登录", "选择账号", "Sign in to Gemini", "Sign in with Google", "Choose an account"
+    };
+    private static readonly string[] RateLimitMarkers = {
+        "已达到上限", "达到使用限制", "请求过多", "请稍后再试", "已超出配额",
+        "You've reached your limit", "reached your usage limit", "Too many requests", "Try again later", "rate limit", "quota exceeded"
+    };
 
     static int Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
         if (args.Length == 0)
         {
-            WriteJsonError(ERR_ARGS, "Missing subcommand. Expected: check | ensure-task-mode | new-chat | list-chats | select-chat | dispatch | dispatch-watch | poll-state | dump");
+            WriteJsonError(ERR_ARGS, "Missing subcommand. Expected: check | ensure-task-mode | new-chat | list-chats | select-chat | dispatch | dispatch-watch | poll-state | stop | click-confirm | dump");
             return ERR_ARGS;
         }
 
@@ -102,6 +133,10 @@ class GeminiUiaHelper
                     );
                 case "poll-state":
                     return CmdPollState();
+                case "stop":
+                    return CmdStop();
+                case "click-confirm":
+                    return CmdClickConfirm(GetStr(opts, "button", ""));
                 case "dump":
                     return CmdDump();
                 default:
@@ -155,6 +190,70 @@ class GeminiUiaHelper
             Thread.Sleep(150);
         }
         return root;
+    }
+
+    private static void MeasureGeminiMemory(out double totalMb, out int procCount)
+    {
+        long totalBytes = 0;
+        procCount = 0;
+        foreach (var p in Process.GetProcessesByName("Gemini"))
+        {
+            procCount++;
+            try
+            {
+                totalBytes += p.WorkingSet64;
+            }
+            catch
+            {
+            }
+            finally
+            {
+                try { p.Dispose(); } catch { }
+            }
+        }
+        totalMb = Math.Round(totalBytes / (1024.0 * 1024.0), 1);
+    }
+
+    private static void ScanButtonsOnce(
+        IUIAutomation2 uia,
+        IUIAutomationElement root,
+        out IUIAutomationElement stopBtn,
+        out List<string> confirmButtons)
+    {
+        stopBtn = null;
+        confirmButtons = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var btns = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (btns == null) return;
+        for (int i = 0; i < btns.Length; i++)
+        {
+            var el = btns.GetElement(i);
+            string nm = SafeName(el).Trim();
+            if (string.IsNullOrEmpty(nm)) continue;
+
+            if (stopBtn == null)
+            {
+                foreach (var s in StopBtnNames)
+                {
+                    if (nm.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        stopBtn = el;
+                        break;
+                    }
+                }
+            }
+
+            if (ArrayContainsIgnoreCase(ConfirmAllowedButtons, nm))
+            {
+                bool enabled = false;
+                try { enabled = (el.CurrentIsEnabled != 0); } catch { enabled = false; }
+                if (enabled && seen.Add(nm))
+                {
+                    confirmButtons.Add(nm);
+                }
+            }
+        }
     }
 
     private static IUIAutomationElement FindEditor(IUIAutomation2 uia, IUIAutomationElement root)
@@ -434,12 +533,14 @@ class GeminiUiaHelper
             {
                 var invNew = (IUIAutomationInvokePattern)newChatEl.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
                 invNew.Invoke();
-                // Fast adaptive wait (50ms polling) until editor is ready instead of fixed 650ms sleep.
-                for (int i = 0; i < 30; i++)
+                // Wait for SPA navigation to settle on a genuinely blank editor (avoid stale pre-navigation state).
+                Thread.Sleep(250);
+                for (int i = 0; i < 40; i++)
                 {
-                    Thread.Sleep(50);
-                    if (FindEditor(uia, root) != null && FindButtonByNames(uia, root, TaskBtnNames, false) != null)
+                    var edNow = FindEditor(uia, root);
+                    if (edNow != null && IsBlankPlaceholder(ReadEditorValue(edNow)) && FindButtonByNames(uia, root, TaskBtnNames, false) != null)
                         break;
+                    Thread.Sleep(60);
                 }
             }
         }
@@ -472,9 +573,19 @@ class GeminiUiaHelper
         vp.SetValue(prompt);
 
         IUIAutomationElement sendBtn = null;
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < 80; i++)
         {
-            Thread.Sleep(30);
+            Thread.Sleep(50);
+            if (i == 25)
+            {
+                var freshEd = FindEditor(uia, root);
+                if (freshEd != null && IsBlankPlaceholder(ReadEditorValue(freshEd)))
+                {
+                    edit = freshEd;
+                    vp = (IUIAutomationValuePattern)edit.GetCurrentPattern(UIA_PatternIds.UIA_ValuePatternId);
+                    vp.SetValue(prompt);
+                }
+            }
             sendBtn = FindButtonByNames(uia, root, SendBtnNames, false);
             if (sendBtn != null && sendBtn.CurrentIsEnabled != 0)
                 break;
@@ -482,7 +593,7 @@ class GeminiUiaHelper
 
         if (sendBtn == null || sendBtn.CurrentIsEnabled == 0)
         {
-            vp.SetValue("");
+            try { vp.SetValue(""); } catch { }
             errMsg = "Send button did not enable after ValuePattern.SetValue.";
             return ERR_INPUT_SUBMIT;
         }
@@ -490,8 +601,19 @@ class GeminiUiaHelper
         if (dryRun)
         {
             readbackLen = ReadEditorValue(edit).Length;
-            vp.SetValue("");
-            Thread.Sleep(80);
+            try { vp.SetValue(""); } catch { }
+            Thread.Sleep(100);
+            var edAfterClear = FindEditor(uia, root);
+            if (edAfterClear != null && !IsBlankPlaceholder(ReadEditorValue(edAfterClear)))
+            {
+                try
+                {
+                    var vpClear = (IUIAutomationValuePattern)edAfterClear.GetCurrentPattern(UIA_PatternIds.UIA_ValuePatternId);
+                    vpClear.SetValue("");
+                }
+                catch { }
+                Thread.Sleep(80);
+            }
             fgUnchanged = (GetForegroundWindow() == fgBefore);
             DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloakedAfter, 4);
             return 0;
@@ -536,10 +658,35 @@ class GeminiUiaHelper
         var uia = CreateUiaNoFocus();
         var root = GetRoot(uia, hwnd);
         var edit = FindEditor(uia, root);
-        var taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
-        var chatBtn = FindButtonByNames(uia, root, ChatBtnNames, false);
-        var stopBtn = FindButtonByNames(uia, root, StopBtnNames, true);
-        var sendBtn = FindButtonByNames(uia, root, SendBtnNames, false);
+        IUIAutomationElement taskBtn = null;
+        IUIAutomationElement chatBtn = null;
+        IUIAutomationElement stopBtn = null;
+        IUIAutomationElement sendBtn = null;
+        var condBtn = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var btns = root.FindAll(TreeScope.TreeScope_Descendants, condBtn);
+        if (btns != null)
+        {
+            for (int i = 0; i < btns.Length; i++)
+            {
+                var el = btns.GetElement(i);
+                string nm = SafeName(el).Trim();
+                if (string.IsNullOrEmpty(nm)) continue;
+                if (taskBtn == null && ArrayContainsIgnoreCase(TaskBtnNames, nm)) taskBtn = el;
+                if (chatBtn == null && ArrayContainsIgnoreCase(ChatBtnNames, nm)) chatBtn = el;
+                if (sendBtn == null && ArrayContainsIgnoreCase(SendBtnNames, nm)) sendBtn = el;
+                if (stopBtn == null)
+                {
+                    foreach (var s in StopBtnNames)
+                    {
+                        if (nm.IndexOf(s, StringComparison.OrdinalIgnoreCase) >= 0) { stopBtn = el; break; }
+                    }
+                }
+            }
+        }
+
+        double memMb; int procCount;
+        MeasureGeminiMemory(out memMb, out procCount);
+        bool memWarn = memMb >= 2048.0;
 
         string taskState = GetToggleState(taskBtn);
         string chatState = GetToggleState(chatBtn);
@@ -560,7 +707,10 @@ class GeminiUiaHelper
         sb.AppendFormat("\"chat_button_state\":{0},", JsonStr(chatState));
         sb.AppendFormat("\"is_task_mode\":{0},", isTaskMode ? "true" : "false");
         sb.AppendFormat("\"busy\":{0},", (stopBtn != null) ? "true" : "false");
-        sb.AppendFormat("\"send_button_ready\":{0}", (sendBtn != null && sendBtn.CurrentIsEnabled != 0) ? "true" : "false");
+        sb.AppendFormat("\"send_button_ready\":{0},", (sendBtn != null && sendBtn.CurrentIsEnabled != 0) ? "true" : "false");
+        sb.AppendFormat(CultureInfo.InvariantCulture, "\"gemini_memory_mb\":{0:0.0},", memMb);
+        sb.AppendFormat("\"process_count\":{0},", procCount);
+        sb.AppendFormat("\"memory_warning\":{0}", memWarn ? "true" : "false");
         sb.Append("}");
         Console.WriteLine(sb.ToString());
         return minimized ? ERR_NO_WINDOW : 0;
@@ -634,20 +784,133 @@ class GeminiUiaHelper
         return 0;
     }
 
-    private static int CmdListChats()
+    private static bool ArrayContainsIgnoreCase(string[] items, string target)
     {
-        IntPtr hwnd; int pid; bool minimized; int cloaked;
-        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        if (string.IsNullOrEmpty(target)) return false;
+        foreach (var it in items)
         {
-            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
-            return ERR_NO_WINDOW;
+            if (string.Equals(it, target, StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
+
+    private static List<string> FindConfirmButtons(IUIAutomation2 uia, IUIAutomationElement root)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+        var btns = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+        if (btns == null) return result;
+        for (int i = 0; i < btns.Length; i++)
+        {
+            var el = btns.GetElement(i);
+            try
+            {
+                if (el.CurrentIsEnabled == 0) continue;
+            }
+            catch
+            {
+                continue;
+            }
+            string nm = SafeName(el).Trim();
+            if (ArrayContainsIgnoreCase(ConfirmAllowedButtons, nm) && seen.Add(nm))
+            {
+                result.Add(nm);
+            }
+        }
+        return result;
+    }
+
+    private static bool DetectConfirmCard(string visibleText, List<string> confirmButtons, out string excerpt)
+    {
+        excerpt = "";
+        int hitIdx = -1;
+        if (!string.IsNullOrEmpty(visibleText))
+        {
+            foreach (var marker in ConfirmCardMarkers)
+            {
+                int idx = visibleText.LastIndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                if (idx > hitIdx) hitIdx = idx;
+            }
         }
 
-        var uia = CreateUiaNoFocus();
-        var root = GetRoot(uia, hwnd);
+        bool hasPos = false;
+        bool hasNeg = false;
+        if (confirmButtons != null)
+        {
+            foreach (var b in confirmButtons)
+            {
+                if (ArrayContainsIgnoreCase(ConfirmPositiveButtons, b)) hasPos = true;
+                if (ArrayContainsIgnoreCase(ConfirmNegativeButtons, b)) hasNeg = true;
+            }
+        }
+
+        bool detected = (hitIdx >= 0) || (hasPos && hasNeg);
+        if (!detected) return false;
+
+        if (!string.IsNullOrEmpty(visibleText))
+        {
+            if (hitIdx >= 0)
+            {
+                int start = Math.Max(0, hitIdx - 450);
+                int len = Math.Min(1200, visibleText.Length - start);
+                excerpt = visibleText.Substring(start, len).Trim();
+            }
+            else
+            {
+                int start = Math.Max(0, visibleText.Length - 1200);
+                excerpt = visibleText.Substring(start).Trim();
+            }
+        }
+        return true;
+    }
+
+    private static void DetectSafetyState(string visibleText, bool hasEditor, out string safetyState, out string safetyReason)
+    {
+        safetyState = "ok";
+        safetyReason = "";
+        if (string.IsNullOrEmpty(visibleText)) return;
+
+        foreach (var m in CaptchaMarkers)
+        {
+            if (visibleText.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                safetyState = "captcha";
+                safetyReason = "Detected captcha/human-verification marker: " + m;
+                return;
+            }
+        }
+
+        if (!hasEditor)
+        {
+            foreach (var m in AuthWallMarkers)
+            {
+                if (visibleText.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    safetyState = "auth_wall";
+                    safetyReason = "Input editor missing and auth-wall marker detected: " + m;
+                    return;
+                }
+            }
+        }
+
+        string tail = visibleText.Length > 2000 ? visibleText.Substring(visibleText.Length - 2000) : visibleText;
+        foreach (var m in RateLimitMarkers)
+        {
+            if (tail.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                safetyState = "rate_limited";
+                safetyReason = "Detected rate-limit/quota marker in recent UI text: " + m;
+                return;
+            }
+        }
+    }
+
+    private static List<string> ListSidebarChatTitles(IUIAutomation2 uia, IUIAutomationElement root)
+    {
+        var chats = new List<string>();
         var cond = uia.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_HyperlinkControlTypeId);
         var links = root.FindAll(TreeScope.TreeScope_Descendants, cond);
-        var chats = new List<string>();
         var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "发起新对话", "New chat", "库", "Library", "已安排", "Scheduled", "自定义", "Customize",
@@ -665,16 +928,23 @@ class GeminiUiaHelper
                 chats.Add(nm);
             }
         }
+        return chats;
+    }
 
-        var sb = new StringBuilder();
-        sb.Append("{\"ok\":true,\"chats\":[");
-        for (int i = 0; i < chats.Count; i++)
+    private static int CmdListChats()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
         {
-            if (i > 0) sb.Append(",");
-            sb.Append(JsonStr(chats[i]));
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
+            return ERR_NO_WINDOW;
         }
-        sb.Append("]}");
-        Console.WriteLine(sb.ToString());
+
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var chats = ListSidebarChatTitles(uia, root);
+
+        Console.WriteLine("{\"ok\":true,\"chats\":" + JsonStrArray(chats) + "}");
         return 0;
     }
 
@@ -762,10 +1032,14 @@ class GeminiUiaHelper
             return 0;
         }
 
+        var chatsAfter = ListSidebarChatTitles(uia, root);
+        string chatsTop = chatsAfter.Count > 0 ? chatsAfter[0] : "";
+
         Console.WriteLine(
             "{\"ok\":true,\"submitted\":true,\"prompt_chars\":" + prompt.Length +
             ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
-            ",\"cloaked_after\":" + cloakedAfter + ",\"dispatch_ms\":" + sw.ElapsedMilliseconds + "}"
+            ",\"cloaked_after\":" + cloakedAfter + ",\"dispatch_ms\":" + sw.ElapsedMilliseconds +
+            ",\"chats_top\":" + JsonStr(chatsTop) + "}"
         );
         return 0;
     }
@@ -861,6 +1135,31 @@ class GeminiUiaHelper
                     }
                     else if (sawBusy || totalSw.ElapsedMilliseconds - dispatchMs > 8000)
                     {
+                        var confirmBtns = FindConfirmButtons(uia, root);
+                        string visibleNow = ExtractAllVisibleText(uia, root, 16000);
+                        string safetyStateNow; string safetyReasonNow;
+                        DetectSafetyState(visibleNow, FindEditor(uia, root) != null, out safetyStateNow, out safetyReasonNow);
+                        if (safetyStateNow != "ok")
+                        {
+                            Console.WriteLine(
+                                "{\"ok\":false,\"code\":" + ERR_SAFETY_BLOCK +
+                                ",\"safety_state\":" + JsonStr(safetyStateNow) +
+                                ",\"safety_reason\":" + JsonStr(safetyReasonNow) +
+                                ",\"error\":" + JsonStr("Safety stop: " + safetyReasonNow) + "}"
+                            );
+                            return ERR_SAFETY_BLOCK;
+                        }
+                        string confirmExcerpt;
+                        if (DetectConfirmCard(visibleNow, confirmBtns, out confirmExcerpt))
+                        {
+                            Console.WriteLine(
+                                "{\"ok\":false,\"code\":" + ERR_NEEDS_APPROVAL +
+                                ",\"needs_approval\":true,\"error\":\"Waiting for human approval on confirmation card.\"" +
+                                ",\"confirm_buttons\":" + JsonStrArray(confirmBtns) +
+                                ",\"confirm_excerpt\":" + JsonStr(confirmExcerpt) + "}"
+                            );
+                            return ERR_NEEDS_APPROVAL;
+                        }
                         idleAfterReply++;
                         if (idleAfterReply >= 2)
                         {
@@ -885,8 +1184,32 @@ class GeminiUiaHelper
                 continue;
             }
 
-            // Not busy: inspect latest assistant reply.
+            // Not busy: inspect safety state and confirmation card first, then latest assistant reply.
             string fullText = ExtractAllVisibleText(uia, root, 16000);
+            string uiSafetyState; string uiSafetyReason;
+            DetectSafetyState(fullText, FindEditor(uia, root) != null, out uiSafetyState, out uiSafetyReason);
+            if (uiSafetyState != "ok")
+            {
+                Console.WriteLine(
+                    "{\"ok\":false,\"code\":" + ERR_SAFETY_BLOCK +
+                    ",\"safety_state\":" + JsonStr(uiSafetyState) +
+                    ",\"safety_reason\":" + JsonStr(uiSafetyReason) +
+                    ",\"error\":" + JsonStr("Safety stop: " + uiSafetyReason) + "}"
+                );
+                return ERR_SAFETY_BLOCK;
+            }
+            var uiConfirmBtns = FindConfirmButtons(uia, root);
+            string uiConfirmExcerpt;
+            if (DetectConfirmCard(fullText, uiConfirmBtns, out uiConfirmExcerpt))
+            {
+                Console.WriteLine(
+                    "{\"ok\":false,\"code\":" + ERR_NEEDS_APPROVAL +
+                    ",\"needs_approval\":true,\"error\":\"Waiting for human approval on confirmation card.\"" +
+                    ",\"confirm_buttons\":" + JsonStrArray(uiConfirmBtns) +
+                    ",\"confirm_excerpt\":" + JsonStr(uiConfirmExcerpt) + "}"
+                );
+                return ERR_NEEDS_APPROVAL;
+            }
             string reply = ExtractLatestAssistantReply(fullText);
             bool hasNewReply = !string.IsNullOrEmpty(reply) && !string.Equals(reply, prevReply, StringComparison.Ordinal);
 
@@ -946,20 +1269,108 @@ class GeminiUiaHelper
 
         var uia = CreateUiaNoFocus();
         var root = GetRoot(uia, hwnd);
-        var stopBtn = FindButtonByNames(uia, root, StopBtnNames, true);
+        IUIAutomationElement stopBtn;
+        List<string> confirmButtons;
+        ScanButtonsOnce(uia, root, out stopBtn, out confirmButtons);
+        var editNow = FindEditor(uia, root);
         string joined = ExtractAllVisibleText(uia, root, 16000);
         string reply = ExtractLatestAssistantReply(joined);
-        bool hasConfirmCard =
-            joined.IndexOf("要运行吗", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            joined.IndexOf("Do you want to run", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            joined.IndexOf("Allow once", StringComparison.OrdinalIgnoreCase) >= 0;
+        string confirmExcerpt;
+        bool hasConfirmCard = DetectConfirmCard(joined, confirmButtons, out confirmExcerpt);
+        string safetyState; string safetyReason;
+        DetectSafetyState(joined, editNow != null, out safetyState, out safetyReason);
+        var chats = ListSidebarChatTitles(uia, root);
+        string chatsTop = chats.Count > 0 ? chats[0] : "";
 
         Console.WriteLine(
             "{\"ok\":true,\"busy\":" + (stopBtn != null ? "true" : "false") +
             ",\"has_confirm_card\":" + (hasConfirmCard ? "true" : "false") +
+            ",\"confirm_buttons\":" + JsonStrArray(confirmButtons) +
+            ",\"confirm_excerpt\":" + JsonStr(confirmExcerpt) +
+            ",\"safety_state\":" + JsonStr(safetyState) +
+            ",\"safety_reason\":" + JsonStr(safetyReason) +
+            ",\"chats_top\":" + JsonStr(chatsTop) +
             ",\"text_length\":" + joined.Length +
             ",\"reply\":" + JsonStr(reply) +
             ",\"text_tail\":" + JsonStr(joined.Length > 4000 ? joined.Substring(joined.Length - 4000) : joined) + "}"
+        );
+        return 0;
+    }
+
+    private static int CmdStop()
+    {
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
+            return ERR_NO_WINDOW;
+        }
+
+        IntPtr fgBefore = GetForegroundWindow();
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var stopBtn = FindButtonByNames(uia, root, StopBtnNames, true);
+        if (stopBtn == null)
+        {
+            IntPtr fgAfterNone = GetForegroundWindow();
+            Console.WriteLine("{\"ok\":true,\"had_stop_button\":false,\"stopped\":true,\"foreground_unchanged\":" + (fgBefore == fgAfterNone ? "true" : "false") + "}");
+            return 0;
+        }
+
+        var inv = (IUIAutomationInvokePattern)stopBtn.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+        inv.Invoke();
+
+        bool stopped = false;
+        for (int i = 0; i < 30; i++)
+        {
+            Thread.Sleep(100);
+            if (FindButtonByNames(uia, root, StopBtnNames, true) == null)
+            {
+                stopped = true;
+                break;
+            }
+        }
+        IntPtr fgAfter = GetForegroundWindow();
+        Console.WriteLine(
+            "{\"ok\":true,\"had_stop_button\":true,\"stopped\":" + (stopped ? "true" : "false") +
+            ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}"
+        );
+        return 0;
+    }
+
+    private static int CmdClickConfirm(string buttonName)
+    {
+        string target = (buttonName ?? "").Trim();
+        if (string.IsNullOrEmpty(target) || !ArrayContainsIgnoreCase(ConfirmAllowedButtons, target))
+        {
+            WriteJsonError(ERR_ARGS, "Button not in allowed confirmation whitelist: " + target);
+            return ERR_ARGS;
+        }
+
+        IntPtr hwnd; int pid; bool minimized; int cloaked;
+        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
+        {
+            WriteJsonError(ERR_NO_WINDOW, "Gemini.exe unavailable or minimized.");
+            return ERR_NO_WINDOW;
+        }
+
+        IntPtr fgBefore = GetForegroundWindow();
+        var uia = CreateUiaNoFocus();
+        var root = GetRoot(uia, hwnd);
+        var btn = FindButtonByNames(uia, root, new[] { target }, false);
+        if (btn == null || btn.CurrentIsEnabled == 0)
+        {
+            WriteJsonError(ERR_INPUT_SUBMIT, "Confirmation button not found or disabled: " + target);
+            return ERR_INPUT_SUBMIT;
+        }
+
+        var inv = (IUIAutomationInvokePattern)btn.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+        inv.Invoke();
+        Thread.Sleep(120);
+        IntPtr fgAfter = GetForegroundWindow();
+        Console.WriteLine(
+            "{\"ok\":true,\"clicked\":" + JsonStr(SafeName(btn).Trim()) +
+            ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}"
         );
         return 0;
     }
@@ -1066,6 +1477,22 @@ class GeminiUiaHelper
     private static void WriteJsonError(int code, string message)
     {
         Console.WriteLine("{\"ok\":false,\"code\":" + code + ",\"error\":" + JsonStr(message) + "}");
+    }
+
+    private static string JsonStrArray(List<string> items)
+    {
+        var sb = new StringBuilder();
+        sb.Append('[');
+        if (items != null)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(JsonStr(items[i]));
+            }
+        }
+        sb.Append(']');
+        return sb.ToString();
     }
 
     private static string JsonStr(string s)

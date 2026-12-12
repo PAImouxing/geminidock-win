@@ -1,121 +1,91 @@
 **简体中文** | [English](README.en.md)
 
-# GeminiDock-Win
+# geminidock-win
 
-[![Platform: Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011%20(x64)-0078D6?logo=windows&logoColor=white)](#环境前提)
-[![Zero Third-Party Deps](https://img.shields.io/badge/Deps-零第三方依赖%20(Python%203.9%2B%20%2B%20.NET%204)-3776AB)](#环境前提)
-[![MCP Ready](https://img.shields.io/badge/MCP-Stdio%20Server-10B981)](#mcp-工具清单)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+把 Windows 版官方 Gemini 桌面端（Task 模式）封装成一个后台运行的 CLI 和 Stdio MCP Server，供 Antigravity、Claude Code、Codex、Cursor 这类主控 Agent 调用。
 
-把 **Windows 版官方 Gemini 桌面端（任务 / Task 模式）** 封装为**真后台、零抢鼠标、零切桌面、零碰剪贴板**的 CLI 与标准 Stdio MCP 子代理服务——让 **Antigravity、Codex、Claude Code、Cursor** 等主控智能体可以把编码、重构、写单测、源码分析等重活派给你的 Gemini 桌面端执行，**大幅节省主控端额度并盘活 Gemini 订阅额度**。
+写这个东西的初衷很简单：主力编码 Agent 额度烧得太快，个人订阅的 Gemini 桌面端额度又经常闲着；我不想走逆向抓 Cookie 反代那套（容易失效也有风控），也不想用模拟键鼠/抢焦点/占剪贴板的脚本打断工作流。
 
----
+底层直接调 Windows 原生 `CUIAutomation8`（`IUIAutomation2.AutoSetFocus = 0`），不抢前台焦点、不切虚拟桌面、不动剪贴板。把 `Gemini.exe` 展开放在 Windows 虚拟桌面 2，自己在桌面 1 正常写代码，把边界清楚的模块实现、补单测、Code Review 丢过去跑，跑完后主控 Agent 直接审 `git diff` 收口。
 
-## 一句话让你的 AI 智能体自动帮你搭好（最推荐）
+## 环境要求
 
-**不需要自己啃文档！** 直接复制下面这句话发给你的 **Antigravity / Codex / Claude Code / Cursor**：
+- Windows 10 / 11 (x64)
+- 已安装并登录官方 [Gemini Windows 桌面端](https://gemini.google/desktop)，账号有「任务（Task）」模式
+- Python 3.9+（仅用标准库，无 `pip` 依赖）
+- Windows 自带 `.NET Framework 4.x` 编译器 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（不用装 Visual Studio）
+- 需要让 Gemini 直接修改本地仓库时，配合 [GemBridge](https://github.com/mingzi206-gh/GemBridge) 挂载本机目录（只读评审走 `mode="ui"` 可不装）
 
-```text
-请阅读 https://raw.githubusercontent.com/PAImouxing/geminidock-win/main/docs/AGENT_SETUP.md 并按步骤在当前 Windows 电脑上帮我自动安装、编译和配置 GeminiDock-Win；遇到需要我手动操作的步骤时停下来一步步指导我。
-```
+## 安装与验证
 
-AI 智能体会自动完成环境检测、克隆、本机零依赖编译、单元测试、MCP 注册和 `GemBridge` 安装；遇到需要你亲自操作的环节（把 Gemini 放到虚拟桌面 2、扫码/输 2 分钟配对码授权、首次同意任务条款），它会自动停下来发清晰步骤给你点完再继续验收。
-
----
-
-## 为什么选择 GeminiDock-Win？
-
-- **真正 0 抢鼠标、0 弹窗、0 切虚拟桌面**：
-  - 传统 Windows UIA2 或键鼠/剪贴板脚本在操作 Electron 版 `Gemini.exe` 时会强制调用 `SetFocus()` 把窗口拉到前台或强切桌面。
-  - 本项目直接调用 Windows 系统原生 **`CUIAutomation8` (`IUIAutomation2.AutoSetFocus = 0`)**，代码内**零 `SetForegroundWindow`、零鼠标/键盘模拟、零剪贴板读写**。将 Gemini 展开放在 **Windows 虚拟桌面 2**，你在桌面 1 正常工作全程无任何闪烁与打扰。
-- **强制「任务（Task）」模式双保险硬门禁**：
-  - 每次 `dispatch` 前自动读取并校验 `任务` / `Task` 按钮 `ToggleState == On` 与输入框占位符（`描述任务` / `Describe a task`），未处于任务模式时自动静默切换；若确认失败直接退出码 `12` 中止，**绝不在普通对话模式误发任务**。
-- **单进程高速通道 + `no_wait` 并发**：
-  - `dispatch-watch` 单进程常驻 `CUIAutomation8`，本地投递实测 **~0.96s**；`file` 模式每 `150ms` 内存级监听 `result.md` 末行 `DONE`（零重复 CLR 冷启动）；支持 `no_wait: true` 投完即返实现主从并行。
-- **零第三方依赖，100% 源码本机编译**：
-  - 不分发任何黑盒 `.exe`/`.dll`；调用 Windows 系统自带 `.NET Framework 4.x csc.exe` 与 `UIAutomationCore.dll` 本机现编，加纯 Python 3.9+ 标准库即可运行，干净透明、无杀软误报。
-- **与 `GemBridge` 无缝拼装读写本地仓库**：
-  - 配合开源 [GemBridge](https://github.com/mingzi206-gh/GemBridge)（官方 Remote MCP + 改前自动快照回滚 + `.env`/`.ssh` 隔离），即使 Windows 版 Gemini 桌面端暂无原生本地文件夹挂载，也能直接安全读写你的本地代码库并把结果写回 `.gemini-task/<task_id>/result.md`。
-
----
-
-## 协同架构一览
-
-```text
-[主控 Agent: Antigravity / Codex / Claude Code / Cursor]
-   │  职责：拆方案、写任务书、审 git diff、跑项目门禁测试
-   │
-   │  ① Stdio MCP: check / dispatch / followup / status
-   ▼
-[GeminiDock-Win (CUIAutomation8 AutoSetFocus=0 + 强制任务模式)]
-   │  ② 跨虚拟桌面 2 静默投递（0 抢鼠 / 0 切屏 / 0 碰剪贴板）
-   ▼
-[Windows 官方 Gemini 桌面端（任务模式，消耗个人 Pro/Ultra 额度）]
-   │  ③ 通过官方 Remote MCP (GemBridge) 安全读写目标本地目录
-   ▼
-[你的本地代码仓库] ──▶ 自动落盘 result.md (末行 DONE) ──▶ 主控 Agent 审 Diff 收口
-```
-
----
-
-## 环境前提
-
-| 条件 | 要求 |
-| :--- | :--- |
-| **系统** | Windows 10 / 11 (x64) |
-| **Gemini 桌面端** | 已安装并登录官方 Windows 版（[gemini.google/desktop](https://gemini.google/desktop)），账号已支持 **任务（Task）模式** |
-| **Python** | Python 3.9+（仅用标准库，零 `pip` 依赖） |
-| **编译器** | Windows 自带 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（无需安装 Visual Studio） |
-| **本地读写桥接（可选）** | 若你的 Gemini 客户端「任务设置」暂不支持关联本地文件夹，建议配合 [GemBridge](https://github.com/mingzi206-gh/GemBridge) + `cloudflared` |
-
----
-
-## 手动快速上手（4 步）
+仓库不提交预编译二进制，`build.ps1` 会用系统自带的 `UIAutomationCore.dll` 和 `csc.exe` 在本机直接编出 `gemini-uia-helper.exe`：
 
 ```powershell
-# 1. 克隆到独立目录
 git clone https://github.com/PAImouxing/geminidock-win.git "$env:USERPROFILE\.local\share\geminidock-win"
 cd "$env:USERPROFILE\.local\share\geminidock-win"
 
-# 2. 本机零依赖编译原生 UIA 助手并跑单元测试
+# 1. 编译原生 UIA 助手并跑离线单测
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 python .\test_geminidock_win.py
 
-# 3. 一键注册 MCP 到宿主（支持 antigravity / cursor / claude / all / print，自动备份 .bak）
+# 2. 注册到宿主 MCP 配置（支持 antigravity / cursor / claude / all / print，会先生成 .bak 备份）
 powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent antigravity
 
-# 4. 打开 Gemini 桌面端（展开，勿最小化，推荐放虚拟桌面 2），运行零发送干跑验收
+# 3. 零发送干跑自检（不会真的点发送）
 powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -DryRunTest
 ```
 
-配置保存后**重启宿主客户端**即可生效。详细联动 `GemBridge` 与常见排错请看 [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)。
+改完配置重启一次宿主客户端即可。如果要让 AI 代理自动帮你走完安装和 GemBridge 配对，可以参考 [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md)。
 
----
+## 主要机制
 
-## MCP 工具清单
+- **后台零抢焦投递**：全链路只用 UIA `ValuePattern` / `InvokePattern` / `TogglePattern`，代码里没有 `SetForegroundWindow`、键鼠模拟和剪贴板读写。每次 `dispatch` 前强制校验处于「任务（Task）」模式，确认失败返回退出码 `12`，不会误发到普通对话里。
+- **脱离式异步任务 + 短长轮询**：`dispatch` 支持 `no_wait: true`，提交后会拉起独立的 Windows 后台 Watcher 进程监听 `result.md` 或 UI 回复并写回 `tasks.json`，配合 `status(task_id, wait_seconds=20)` 轮询，避开 MCP 宿主长同步阻塞超时；同时支持 `notifications/cancelled` 与 `cancel` 随时停掉。
+- **确认卡安全门禁 (`needs_approval`)**：Gemini 弹出「要运行吗 / Allow once」等操作确认卡时，Watcher 会直接暂停并把卡片内容和按钮列表回传主控（退出码 `19`），不会误判卡死乱催促；必须经人工同意后携带 `user_confirmed: true` 调用 `approve` 才会触发白名单按钮。
+- **上下文打包与防泄密**：`dispatch` 可直接传 `context_files`、`context_dirs`、`git_diff_cwd`（含 `git_diff_base` / `git_diff_staged`，带防 `-` 参数注入校验），硬拦截 `.env`、`.ssh`、`*.pem`/`*.key`、`id_rsa`、`cookies`、`credentials.json` 等敏感文件与软链；上下文超过 `24 KiB` 自动落盘到 `.gemini-task/<task_id>/context.md`，避免往编辑器塞超大文本卡顿。
+- **并发隔离与交活机械自检**：同一项目目录默认禁止两个写码任务（`mode="file"`）同时写盘防覆盖，跨项目写码和只读 `mode="ui"` 评审可并发；非当前前台窗口的任务 Watcher 不会误读别人的界面状态。任务完成后自动对比派发前的 Git 基线，输出 `newly_changed_files`、`diff_stat`、`head_changed`（检测违规 `git commit`）、`scope_violations`（对照 `allowed_files` 白名单）以及 `[REDACTED` 占位符误写检查。
+- **护号限速与熔断**：两次真实发信之间默认保持 `4s` 最小间隔；界面出现验证码、登录墙或限流提示时自动进入冷却期（退出码 `20`），人工处理后运行 `python geminidock_win.py reset-cooldown` 解除。
+- **本地规则装配**：把项目专属规则放到本地 `gemini-skills/*.md`（已被 `.gitignore` 忽略），`check` 会列出可用规则名，`dispatch` 传 `skill_profiles` 即可自动拼进任务书。
 
-| 工具 | 作用 | 常用参数 |
-| :--- | :--- | :--- |
-| `check` | 只读检测 Gemini 窗口、虚拟桌面状态、是否最小化、是否处于任务模式与是否忙碌 | 无 |
-| `dispatch` | 强制任务模式后台派发新任务并回收结果 | `dir`、`brief_text`、`mode`（`file` / `ui`）、`timeout_min`、`gembridge_hint`、`no_wait`、`dry_run` |
-| `followup` | 在已有 `task_id` 任务线程内继续追问 | `task_id`、`text`、`timeout_min`、`dry_run` |
-| `status` | 查看在跑与最近的历史任务清单 | `all`（可选） |
+## MCP 工具
 
----
+Server 实现了 stdio JSON-RPC 2.0（同时兼容换行分帧和 `Content-Length` 分帧），只读工具均已标注 `readOnlyHint: true`。
 
-## 使用边界与安全说明
+| 工具 | 只读 | 用途 | 主要参数 |
+| :--- | :---: | :--- | :--- |
+| `check` | 是 | 检查 Gemini 窗口、虚拟桌面、Task 模式、内存占用、冷却态与可用 `gemini-skills` | 无 |
+| `dispatch` | 否 | 派发新任务（支持异步 Watcher、上下文打包、白名单与规则装配） | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `no_wait`, `wait_seconds`, `dry_run` |
+| `status` | 是 | 查历史任务列表，或按 `task_id` 短长轮询单任务进度、结果与 `audit` 自检报告 | `task_id`, `wait_seconds`, `max_chars`, `all` |
+| `approve` | 否 | 响应 `needs_approval` 确认卡（强制 `user_confirmed: true`） | `task_id`, `button`, `user_confirmed`, `no_wait`, `wait_seconds` |
+| `followup` | 否 | 在原任务线程继续追问（默认自动切回原会话标题防串台） | `task_id`, `text`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
+| `cancel` | 否 | 终止后台 Watcher 并点击 Gemini 停止按钮 | `task_id` |
+| `list_chats` | 是 | 列出侧边栏可见会话标题 | 无 |
+| `read_chat` | 是 | 读取当前或指定标题会话的最新回复与确认卡状态 | `title`, `max_chars` |
 
-1. **窗口不可最小化**：Chromium/Electron 最小化后会挂起渲染器导致 UIA 失效（工具会主动返回退出码 `11` 保护，绝不强行弹窗）。推荐把 Gemini **展开放在 Windows 虚拟桌面 2**，桌面 1 全程零干扰。
-2. **定位为“重活低频大包”**：适合派发多文件模块编写、重构、单元测试等重活；小修几行建议主控 Agent 直接改，既省时间又避免高频自动化触发平台风控。
-3. **安全护栏与审核**：内置任务书默认禁止执行 `git commit` / `git push` / `rm -rf`，且可通过环境变量 `GEMINIDOCK_EXTRA_RULES` 附加项目专属红线；强烈建议配合 `GemBridge --standard`（禁用自由 Shell + 改前自动快照）并由主控 Agent 审完 `git diff` 再提交。
-4. **免责声明**：本工具仅作为个人本机桌面辅助效率工具，通过系统标准 UI Automation 接口交互，不提取任何凭证/Cookie/Token，也不反代任何订阅接口；请自行评估并遵守相关服务条款。
+## 常用退出码
 
----
+| 退出码 | 含义 |
+| :---: | :--- |
+| `0` | 成功 |
+| `11` | 未找到 `Gemini.exe` 或窗口已最小化 |
+| `12` | 未能确认/切换到 Task 模式 |
+| `14` | 找不到输入框、提交失败或会话切换失败 |
+| `16` | 生成停止但 `result.md` 未出现末行 `DONE` |
+| `18` | 当前窗口忙碌或同目录已有写码任务在跑 |
+| `19` | 命中确认卡，等待人工审批 (`needs_approval`) |
+| `20` | 触发验证码 / 登录墙 / 限流冷却熔断 (`blocked_safety`) |
+| `124` | 等待超时 |
 
-## 致谢与灵感
+## 已知限制与使用建议
 
-- [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)（macOS 原版思路与 `.gemini-task` 交接合同）
-- [mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge)（极其出色的 Remote MCP 网关与改前快照机制）
+- **不要最小化 `Gemini.exe`**：Chromium/Electron 窗口最小化后会挂起渲染，UIA 拿不到控件树（代码会返回 `11` 退出，不会强行拉前台）。正确用法是保持窗口展开，丢到 Windows 虚拟桌面 2（`Win + Tab` 拖过去）。
+- **分工边界**：Gemini 桌面端 Task 模式不能独立调 reasoning effort，更适合边界清楚的单/少文件改动、补单元测试、写文档、以及传入 `git_diff_cwd` 做独立 Code Review；大型跨模块架构重构和复杂排障还是留在主力 Agent 里做更省返工成本。
+- **合规与安全**：本项目只通过系统标准 UIA 接口操作本机客户端，不碰 Cookie/Token，不做 API 反代；不要拿来高频刷量。配合 GemBridge 时建议日常开 `--standard` 模式，且所有改动由主控 Agent 审完 `git diff` 再提交。
+
+## 致谢
+
+- [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)（macOS 原版思路与 `.gemini-task` 交接方式）
+- [mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge)（本机仓库 Remote MCP 网关与改前快照）
 
 ## License
 

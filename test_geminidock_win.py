@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and mock-E2E tests for GeminiDock-Win (never sends real messages to Gemini)."""
+"""Unit and mock-E2E tests for GeminiDock-Win v2 (never sends real messages to Gemini)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -32,11 +34,17 @@ class TestGeminiDockWin(unittest.TestCase):
             p.write_text("Summary\n\nDONE\n\n", encoding="utf-8")
             self.assertTrue(gd.result_is_done(p))
 
+    def test_redact_sensitive(self) -> None:
+        raw = "cookie __Secure-1PSID=secret_cookie_value; Authorization: Bearer abcdef1234567890"
+        cleaned = gd.redact_sensitive(raw)
+        self.assertNotIn("secret_cookie_value", cleaned)
+        self.assertNotIn("abcdef1234567890", cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
     def test_dispatch_lock_reclaims_dead_pid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
             lock_path = sd / "dispatch.lock"
-            # PID 999999 is non-existent; DispatchLock should reclaim it cleanly.
             lock_path.write_text(json.dumps({"pid": 999999, "created_at": 1.0}), encoding="utf-8")
             with gd.DispatchLock(sd, timeout_sec=3.0):
                 self.assertTrue(lock_path.exists())
@@ -90,10 +98,10 @@ class TestGeminiDockWin(unittest.TestCase):
                         m = re.search(r"结果文件\\*\\*：`([^`]+)`", prompt_text)
                         if m:
                             Path(m.group(1)).write_text("Mock edit complete\\nDONE\\n", encoding="utf-8")
-                        print(json.dumps({"ok": True, "submitted": True, "foreground_unchanged": True}))
+                        print(json.dumps({"ok": True, "submitted": True, "foreground_unchanged": True, "chats_top": "Mock Chat 1"}))
                         sys.exit(0)
                     if cmd == "poll-state":
-                        print(json.dumps({"ok": True, "busy": False, "text_tail": "Mock UI reply"}))
+                        print(json.dumps({"ok": True, "busy": False, "has_confirm_card": False, "confirm_buttons": [], "chats_top": "Mock Chat 1", "text_tail": "Mock UI reply"}))
                         sys.exit(0)
                     """
                 ).strip(),
@@ -103,8 +111,8 @@ class TestGeminiDockWin(unittest.TestCase):
             env = os.environ.copy()
             env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
             env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
 
-            # 1) dry-run leaves no leftover .gemini-task directory
             r_dry = subprocess.run(
                 [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(target_dir), "--brief", "dry test", "--dry-run"],
                 capture_output=True,
@@ -116,7 +124,6 @@ class TestGeminiDockWin(unittest.TestCase):
             self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
             self.assertFalse((target_dir / ".gemini-task").exists())
 
-            # 2) file mode completes cleanly when mock writes DONE
             r_run = subprocess.run(
                 [
                     sys.executable,
@@ -141,7 +148,6 @@ class TestGeminiDockWin(unittest.TestCase):
             self.assertEqual(payload["status"], "done")
             self.assertIn("Mock edit complete", payload["result"])
 
-            # 3) status lists the completed task
             r_st = subprocess.run(
                 [sys.executable, str(ROOT / "geminidock_win.py"), "status"],
                 capture_output=True,
@@ -153,8 +159,417 @@ class TestGeminiDockWin(unittest.TestCase):
             self.assertEqual(r_st.returncode, 0)
             st_data = json.loads(r_st.stdout)
             self.assertEqual(len(st_data["tasks"]), 1)
+            self.assertEqual(st_data["tasks"][0]["chat_title"], "Mock Chat 1")
 
-    def test_mcp_protocol_both_framings(self) -> None:
+    def test_async_detached_watcher_and_status_long_poll(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "project"
+            target_dir.mkdir()
+
+            mock_helper = td_path / "mock_async_helper.py"
+            mock_helper.write_text(
+                textwrap.dedent(
+                    """
+                    import json, sys
+                    cmd = sys.argv[1]
+                    if cmd == "dispatch":
+                        print(json.dumps({"ok": True, "submitted": True, "foreground_unchanged": True, "chats_top": "Async Task Chat"}))
+                        sys.exit(0)
+                    if cmd == "poll-state":
+                        print(json.dumps({"ok": True, "busy": True, "has_confirm_card": False, "confirm_buttons": [], "chats_top": "Async Task Chat", "text_tail": "Working..."}))
+                        sys.exit(0)
+                    """
+                ).strip(),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            r_disp = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "async work",
+                    "--no-wait",
+                    "--poll-interval",
+                    "0.1",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_disp.returncode, 0, r_disp.stdout + r_disp.stderr)
+            disp = json.loads(r_disp.stdout)
+            self.assertEqual(disp["status"], "running")
+            task_id = disp["task_id"]
+            result_path = Path(disp["result_path"])
+
+            def _delayed_done() -> None:
+                time.sleep(0.45)
+                result_path.write_text("Async result ready\nDONE\n", encoding="utf-8")
+
+            t = threading.Thread(target=_delayed_done, daemon=True)
+            t.start()
+
+            r_poll = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "status",
+                    "--task-id",
+                    task_id,
+                    "--wait-seconds",
+                    "6",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            t.join(timeout=2.0)
+            self.assertEqual(r_poll.returncode, 0, r_poll.stdout + r_poll.stderr)
+            st = json.loads(r_poll.stdout)
+            self.assertEqual(st["task"]["status"], "done")
+            self.assertIn("Async result ready", st["task"]["result"])
+            wpid = int(disp.get("worker_pid") or 0)
+            deadline = time.monotonic() + 3.0
+            while wpid > 0 and gd.is_pid_alive(wpid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+    def test_confirm_card_pauses_and_approve_gate_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "project"
+            target_dir.mkdir()
+            marker_file = td_path / "approved.flag"
+            nudge_log = td_path / "nudge.log"
+            result_target_holder = td_path / "result_path.txt"
+
+            mock_helper = td_path / "mock_confirm_helper.py"
+            mock_helper.write_text(
+                textwrap.dedent(
+                    f"""
+                    import json, re, sys
+                    from pathlib import Path
+
+                    marker = Path({str(marker_file)!r})
+                    nudge_log = Path({str(nudge_log)!r})
+                    holder = Path({str(result_target_holder)!r})
+                    cmd = sys.argv[1]
+
+                    if cmd == "dispatch":
+                        pf_idx = sys.argv.index("--prompt-file") + 1
+                        txt = Path(sys.argv[pf_idx]).read_text(encoding="utf-8")
+                        if "请继续完成任务" in txt:
+                            nudge_log.write_text("NUDGED", encoding="utf-8")
+                        m = re.search(r"结果文件\\*\\*：`([^`]+)`", txt)
+                        if m:
+                            holder.write_text(m.group(1), encoding="utf-8")
+                        print(json.dumps({{"ok": True, "submitted": True, "chats_top": "Confirm Thread"}}))
+                        sys.exit(0)
+                    if cmd == "poll-state":
+                        if not marker.exists():
+                            print(json.dumps({{
+                                "ok": True,
+                                "busy": False,
+                                "has_confirm_card": True,
+                                "confirm_buttons": ["允许一次", "拒绝"],
+                                "confirm_excerpt": "要运行吗: pytest -q",
+                                "chats_top": "Confirm Thread",
+                                "reply": "",
+                                "text_tail": "要运行吗: pytest -q"
+                            }}))
+                        else:
+                            print(json.dumps({{
+                                "ok": True,
+                                "busy": False,
+                                "has_confirm_card": False,
+                                "confirm_buttons": [],
+                                "chats_top": "Confirm Thread",
+                                "reply": "Done after approval",
+                                "text_tail": "Done after approval"
+                            }}))
+                        sys.exit(0)
+                    if cmd == "click-confirm":
+                        btn = sys.argv[sys.argv.index("--button") + 1]
+                        marker.write_text(btn, encoding="utf-8")
+                        if holder.exists():
+                            Path(holder.read_text(encoding="utf-8")).write_text("Approved and finished\\nDONE\\n", encoding="utf-8")
+                        print(json.dumps({{"ok": True, "clicked": btn, "foreground_unchanged": True}}))
+                        sys.exit(0)
+                    if cmd == "select-chat":
+                        print(json.dumps({{"ok": True, "selected": "Confirm Thread"}}))
+                        sys.exit(0)
+                    """
+                ).strip(),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            # 1) Dispatch hits confirm card -> exits 19 (needs_approval), NEVER sends nudge
+            r1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "run tests",
+                    "--poll-interval",
+                    "0.05",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, gd.ERR_NEEDS_APPROVAL, r1.stdout + r1.stderr)
+            p1 = json.loads(r1.stdout)
+            self.assertEqual(p1["status"], "needs_approval")
+            self.assertIn("允许一次", p1["approval"]["buttons"])
+            self.assertFalse(nudge_log.exists(), "Must never send nudge when confirm card is present")
+            task_id = p1["task_id"]
+
+            # 2) Approve without --user-confirmed is blocked
+            r_no_confirm = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "approve", "--task-id", task_id, "--button", "允许一次"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_no_confirm.returncode, 2)
+            self.assertFalse(marker_file.exists())
+
+            # 3) Approve with unlisted button is blocked
+            r_bad_btn = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "approve", "--task-id", task_id, "--button", "删除全部", "--user-confirmed"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_bad_btn.returncode, 2)
+            self.assertFalse(marker_file.exists())
+
+            # 4) Approve with --user-confirmed succeeds and finishes task
+            r_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "approve",
+                    "--task-id",
+                    task_id,
+                    "--button",
+                    "允许一次",
+                    "--user-confirmed",
+                    "--no-wait",
+                    "--wait-seconds",
+                    "5",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            p_ok = json.loads(r_ok.stdout)
+            self.assertEqual(p_ok["status"], "done")
+            self.assertEqual(marker_file.read_text(encoding="utf-8"), "允许一次")
+
+    def test_cancel_and_dead_worker_reconcile(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "project"
+            target_dir.mkdir()
+            stop_flag = td_path / "stop.flag"
+
+            mock_helper = td_path / "mock_cancel_helper.py"
+            mock_helper.write_text(
+                textwrap.dedent(
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    stop_flag = Path({str(stop_flag)!r})
+                    cmd = sys.argv[1]
+                    if cmd == "dispatch":
+                        print(json.dumps({{"ok": True, "submitted": True, "chats_top": "Long Job"}}))
+                        sys.exit(0)
+                    if cmd == "poll-state":
+                        print(json.dumps({{"ok": True, "busy": True, "has_confirm_card": False, "chats_top": "Long Job"}}))
+                        sys.exit(0)
+                    if cmd == "stop":
+                        stop_flag.write_text("STOPPED", encoding="utf-8")
+                        print(json.dumps({{"ok": True, "had_stop_button": True, "stopped": True}}))
+                        sys.exit(0)
+                    """
+                ).strip(),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            r_disp = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(target_dir), "--brief", "long job", "--no-wait"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_disp.returncode, 0, r_disp.stdout + r_disp.stderr)
+            task_id = json.loads(r_disp.stdout)["task_id"]
+
+            r_cancel = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "cancel", "--task-id", task_id],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_cancel.returncode, 0, r_cancel.stdout + r_cancel.stderr)
+            c_payload = json.loads(r_cancel.stdout)
+            self.assertEqual(c_payload["status"], "cancelled")
+            self.assertTrue(stop_flag.exists())
+
+            # Dead worker PID reconciliation
+            gd.save_task_record(
+                state_dir,
+                "dead-task-1",
+                {
+                    "task_id": "dead-task-1",
+                    "dir": str(target_dir),
+                    "mode": "file",
+                    "result_path": str(target_dir / ".gemini-task" / "dead-task-1" / "result.md"),
+                    "status": "running",
+                    "worker_pid": 999999,
+                    "created_at": time.time(),
+                },
+            )
+            rec = gd.reconcile_and_load_task(state_dir, "dead-task-1")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["status"], "failed")
+
+    def test_followup_switches_back_to_recorded_chat_and_blocks_crosstalk(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "project"
+            target_dir.mkdir()
+            selected_log = td_path / "selected.txt"
+
+            mock_helper = td_path / "mock_fu_helper.py"
+            mock_helper.write_text(
+                textwrap.dedent(
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    sel_log = Path({str(selected_log)!r})
+                    cmd = sys.argv[1]
+                    if cmd == "poll-state":
+                        print(json.dumps({{"ok": True, "busy": False, "has_confirm_card": False, "chats_top": "Different Chat"}}))
+                        sys.exit(0)
+                    if cmd == "select-chat":
+                        title = sys.argv[sys.argv.index("--title") + 1]
+                        if title == "Missing Thread":
+                            print(json.dumps({{"ok": False, "code": 14, "error": "Chat not found"}}))
+                            sys.exit(14)
+                        sel_log.write_text(title, encoding="utf-8")
+                        print(json.dumps({{"ok": True, "selected": title}}))
+                        sys.exit(0)
+                    if cmd == "dispatch":
+                        print(json.dumps({{"ok": True, "dry_run": True}}))
+                        sys.exit(0)
+                    """
+                ).strip(),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            rp = target_dir / ".gemini-task" / "fu-1" / "result.md"
+            rp.parent.mkdir(parents=True, exist_ok=True)
+            rp.write_text("Initial\nDONE\n", encoding="utf-8")
+            gd.save_task_record(
+                state_dir,
+                "fu-1",
+                {
+                    "task_id": "fu-1",
+                    "dir": str(target_dir),
+                    "mode": "file",
+                    "result_path": str(rp),
+                    "status": "done",
+                    "chat_title": "Original Thread",
+                    "created_at": time.time(),
+                },
+            )
+
+            r_fu = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "followup", "--task-id", "fu-1", "--text", "continue", "--dry-run"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_fu.returncode, 0, r_fu.stdout + r_fu.stderr)
+            self.assertEqual(selected_log.read_text(encoding="utf-8"), "Original Thread")
+
+            # Missing thread refuses to send unless --force-current-chat
+            gd.save_task_record(
+                state_dir,
+                "fu-2",
+                {
+                    "task_id": "fu-2",
+                    "dir": str(target_dir),
+                    "mode": "file",
+                    "result_path": str(rp),
+                    "status": "done",
+                    "chat_title": "Missing Thread",
+                    "created_at": time.time(),
+                },
+            )
+            r_block = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "followup", "--task-id", "fu-2", "--text", "continue", "--dry-run"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_block.returncode, 14)
+
+    def test_mcp_protocol_v2_annotations_and_approve_gate(self) -> None:
         # NDJSON framing
         init_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}).encode("utf-8") + b"\n"
         msg, framed = mcp_server.read_framed_message(io.BytesIO(init_req))
@@ -162,15 +577,476 @@ class TestGeminiDockWin(unittest.TestCase):
         resp = mcp_server.handle_message(msg)
         self.assertIsNotNone(resp)
         self.assertEqual(resp["result"]["serverInfo"]["name"], "geminidock-win")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "2.2.0")
 
-        # Content-Length framing
+        # Content-Length framing + 8 tools + annotations
         body = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}).encode("utf-8")
         raw = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
         msg2, framed2 = mcp_server.read_framed_message(io.BytesIO(raw))
         self.assertTrue(framed2)
         resp2 = mcp_server.handle_message(msg2)
-        tool_names = [t["name"] for t in resp2["result"]["tools"]]
-        self.assertEqual(tool_names, ["check", "dispatch", "followup", "status"])
+        tools = resp2["result"]["tools"]
+        tool_names = [t["name"] for t in tools]
+        self.assertEqual(
+            tool_names,
+            ["check", "dispatch", "followup", "status", "approve", "cancel", "list_chats", "read_chat"],
+        )
+        dispatch_props = next(t["inputSchema"]["properties"] for t in tools if t["name"] == "dispatch")
+        for key in (
+            "context_files",
+            "context_dirs",
+            "git_diff_cwd",
+            "git_diff_base",
+            "git_diff_staged",
+            "skill_profiles",
+            "allowed_files",
+            "allow_concurrent_same_dir",
+        ):
+            self.assertIn(key, dispatch_props)
+
+        readonly_map = {t["name"]: t["annotations"]["readOnlyHint"] for t in tools}
+        self.assertTrue(readonly_map["check"])
+        self.assertTrue(readonly_map["status"])
+        self.assertTrue(readonly_map["list_chats"])
+        self.assertTrue(readonly_map["read_chat"])
+        self.assertFalse(readonly_map["dispatch"])
+        self.assertFalse(readonly_map["approve"])
+
+        # MCP-level approve safety gate blocks user_confirmed != True
+        blocked = mcp_server.handle_tool_call("approve", {"task_id": "t1", "button": "允许", "user_confirmed": False})
+        self.assertTrue(blocked["isError"])
+        self.assertIn("user_confirmed", blocked["content"][0]["text"])
+
+        # notifications/cancelled cancels matching request_id
+        self.assertIsNone(mcp_server.handle_message({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 777}}))
+        code, out = mcp_server.run_cli(["status"], timeout_sec=5.0, request_id=777)
+        self.assertEqual(code, 130)
+        self.assertIn("cancelled", out.lower())
+
+    def test_mcp_stdio_live_pipe_no_stdin_deadlock(self) -> None:
+        """Regression test: threaded tools/call must not deadlock on Windows stdin pipe inheritance."""
+        with tempfile.TemporaryDirectory() as td:
+            env = os.environ.copy()
+            env["GEMINIDOCK_STATE_DIR"] = str(Path(td) / "state")
+            proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "mcp_server.py")],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}) + "\n")
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "status", "arguments": {}}}) + "\n")
+                proc.stdin.flush()
+
+                responses = {}
+                deadline = time.monotonic() + 8.0
+                while len(responses) < 2 and time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    data = json.loads(line)
+                    responses[data.get("id")] = data
+                self.assertIn(1, responses)
+                self.assertIn(2, responses)
+                self.assertFalse(responses[2]["result"]["isError"])
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                proc.wait(timeout=5.0)
+
+    def test_context_packer_blocks_secrets_and_offloads_large_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            repo = td_path / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("print('hello')\n", encoding="utf-8")
+            (repo / ".env").write_text("API_KEY=super_secret\n", encoding="utf-8")
+            (repo / "id_rsa").write_text("PRIVATE KEY\n", encoding="utf-8")
+            (repo / "bin.dat").write_bytes(b"\x00\x01\x02\x03")
+            (repo / "node_modules").mkdir()
+            (repo / "node_modules" / "pkg.js").write_text("ignored\n", encoding="utf-8")
+
+            # Sensitive files hard-blocked
+            for bad in (repo / ".env", repo / "id_rsa"):
+                self.assertTrue(gd.is_sensitive_file_path(bad))
+                with self.assertRaises(ValueError):
+                    gd.read_safe_text_file(str(bad))
+
+            # Dir snapshot skips secrets, binaries, and node_modules
+            dir_ctx = gd.collect_dir_context([str(repo)])
+            self.assertIn("app.py", dir_ctx["text"])
+            self.assertIn("skipped: sensitive", dir_ctx["text"])
+            self.assertNotIn("super_secret", dir_ctx["text"])
+            self.assertNotIn("pkg.js", dir_ctx["text"])
+            self.assertIn("bin.dat (binary)", dir_ctx["text"])
+
+            # Large context automatically offloads to context.md
+            big_file = repo / "large.py"
+            big_file.write_text("# line\n" * 600, encoding="utf-8")
+            task_dir = repo / ".gemini-task" / "t-pack"
+            old_env = os.environ.get("GEMINIDOCK_INLINE_CONTEXT_BYTES")
+            os.environ["GEMINIDOCK_INLINE_CONTEXT_BYTES"] = "1024"
+            try:
+                packed = gd.pack_task_context(
+                    task_dir=task_dir,
+                    mode="file",
+                    context_files=[str(big_file)],
+                    context_dirs=[],
+                    git_diff_cwd="",
+                    git_diff_base="",
+                    git_diff_staged=False,
+                    dry_run=False,
+                )
+            finally:
+                if old_env is None:
+                    os.environ.pop("GEMINIDOCK_INLINE_CONTEXT_BYTES", None)
+                else:
+                    os.environ["GEMINIDOCK_INLINE_CONTEXT_BYTES"] = old_env
+
+            self.assertTrue(packed["packed_as_file"])
+            ctx_path = Path(packed["context_file"])
+            self.assertTrue(ctx_path.exists())
+            self.assertIn("context.md", packed["inline_block"])
+            self.assertLess(len(packed["inline_block"]), len(ctx_path.read_text(encoding="utf-8")))
+
+    def test_git_diff_collector_and_flag_injection_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "gitrepo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
+            f = repo / "hello.py"
+            f.write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "hello.py"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+            f.write_text("x = 2\n", encoding="utf-8")
+
+            res = gd.collect_git_diff(str(repo))
+            self.assertIn("-x = 1", res["text"])
+            self.assertIn("+x = 2", res["text"])
+
+            with self.assertRaises(ValueError):
+                gd.collect_git_diff(str(repo), base_ref="--output=evil")
+            with self.assertRaises(ValueError):
+                gd.collect_git_diff(str(repo), base_ref="HEAD --stat")
+
+    def test_safety_trip_blocks_nudge_cooldown_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "project"
+            target_dir.mkdir()
+            nudge_log = td_path / "nudge.log"
+
+            mock_helper = td_path / "mock_safety_helper.py"
+            mock_helper.write_text(
+                textwrap.dedent(
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    nudge_log = Path({str(nudge_log)!r})
+                    cmd = sys.argv[1]
+                    if cmd == "check":
+                        print(json.dumps({{"ok": True, "is_task_mode": True, "minimized": False}}))
+                        sys.exit(0)
+                    if cmd == "dispatch":
+                        pf_idx = sys.argv.index("--prompt-file") + 1
+                        txt = Path(sys.argv[pf_idx]).read_text(encoding="utf-8")
+                        if "请继续完成任务" in txt:
+                            nudge_log.write_text("NUDGED", encoding="utf-8")
+                        print(json.dumps({{"ok": True, "submitted": True, "chats_top": "Safety Chat"}}))
+                        sys.exit(0)
+                    if cmd == "poll-state":
+                        print(json.dumps({{
+                            "ok": True,
+                            "busy": False,
+                            "has_confirm_card": False,
+                            "confirm_buttons": [],
+                            "safety_state": "rate_limited",
+                            "safety_reason": "Detected rate-limit/quota marker",
+                            "chats_top": "Safety Chat",
+                            "text_tail": "You've reached your limit"
+                        }}))
+                        sys.exit(0)
+                    """
+                ).strip(),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            r1 = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(target_dir), "--brief", "do work", "--poll-interval", "0.05"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r1.returncode, gd.ERR_SAFETY_BLOCK, r1.stdout + r1.stderr)
+            p1 = json.loads(r1.stdout)
+            self.assertEqual(p1["status"], "blocked_safety")
+            self.assertFalse(nudge_log.exists(), "Must never nudge on rate_limited/captcha")
+
+            # Second dispatch immediately rejected during active cooldown
+            r2 = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(target_dir), "--brief", "again"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r2.returncode, gd.ERR_SAFETY_BLOCK)
+            self.assertGreater(json.loads(r2.stdout)["cooldown_remaining_sec"], 0)
+
+            # check reports safety cooldown
+            r_chk = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "check"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_chk.returncode, 0)
+            self.assertTrue(json.loads(r_chk.stdout)["safety"]["cooldown_active"])
+
+            # reset-cooldown clears active cooldown
+            r_rst = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "reset-cooldown"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_rst.returncode, 0)
+            self.assertFalse(json.loads(r_rst.stdout)["safety"]["cooldown_active"])
+
+    def test_send_pacing_interval_enforced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            old_env = os.environ.get("GEMINIDOCK_MIN_SEND_INTERVAL_SEC")
+            os.environ["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0.35"
+            try:
+                err1, w1 = gd.enforce_send_pacing_and_cooldown(sd)
+                self.assertIsNone(err1)
+                self.assertEqual(w1, 0.0)
+                t0 = time.monotonic()
+                err2, w2 = gd.enforce_send_pacing_and_cooldown(sd)
+                elapsed = time.monotonic() - t0
+                self.assertIsNone(err2)
+                self.assertGreater(w2, 0.2)
+                self.assertGreaterEqual(elapsed, 0.25)
+            finally:
+                if old_env is None:
+                    os.environ.pop("GEMINIDOCK_MIN_SEND_INTERVAL_SEC", None)
+                else:
+                    os.environ["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = old_env
+
+    def test_repo_write_fence_and_cross_project_watcher_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            repo1 = td_path / "repo1"
+            repo2 = td_path / "repo2"
+            repo1.mkdir()
+            repo2.mkdir()
+            nudge_log = td_path / "nudge.log"
+
+            mock_helper = td_path / "mock_conc_helper.py"
+            mock_helper.write_text(
+                textwrap.dedent(
+                    f"""
+                    import json, sys
+                    from pathlib import Path
+                    nudge_log = Path({str(nudge_log)!r})
+                    cmd = sys.argv[1]
+                    if cmd == "dispatch":
+                        pf_idx = sys.argv.index("--prompt-file") + 1
+                        txt = Path(sys.argv[pf_idx]).read_text(encoding="utf-8")
+                        if "请继续完成任务" in txt:
+                            nudge_log.write_text("NUDGED", encoding="utf-8")
+                        print(json.dumps({{"ok": True, "submitted": True, "chats_top": "Chat"}}))
+                        sys.exit(0)
+                    if cmd == "poll-state":
+                        # Deliberately report idle to verify background non-active Watcher does NOT stall or nudge!
+                        print(json.dumps({{"ok": True, "busy": False, "has_confirm_card": False, "safety_state": "ok", "chats_top": "Chat"}}))
+                        sys.exit(0)
+                    """
+                ).strip(),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            # 1) Dispatch Task A to repo1 (file mode, async)
+            r_a = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(repo1), "--brief", "task A", "--no-wait", "--poll-interval", "0.05"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_a.returncode, 0, r_a.stdout + r_a.stderr)
+            a_data = json.loads(r_a.stdout)
+            task_a = a_data["task_id"]
+
+            # 2) Concurrent file-mode dispatch to SAME repo1 is blocked by repo write fence (exit 18)
+            r_dup = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(repo1), "--brief", "task A2", "--no-wait"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_dup.returncode, 18)
+            self.assertEqual(json.loads(r_dup.stdout)["active_task_id"], task_a)
+
+            # 3) Cross-project Task B to repo2 succeeds and takes active_window_task_id
+            r_b = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "dispatch", "--dir", str(repo2), "--brief", "task B", "--no-wait", "--poll-interval", "0.05"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(r_b.returncode, 0, r_b.stdout + r_b.stderr)
+            b_data = json.loads(r_b.stdout)
+            task_b = b_data["task_id"]
+
+            # Wait briefly: Task A is no longer active window owner so it MUST stay running and NEVER nudge/stall
+            time.sleep(0.55)
+            rec_a_mid = gd.reconcile_and_load_task(state_dir, task_a)
+            self.assertEqual(rec_a_mid["status"], "running")
+
+            # Complete both result.md files independently
+            Path(a_data["result_path"]).write_text("Task A finished\nDONE\n", encoding="utf-8")
+            Path(b_data["result_path"]).write_text("Task B finished\nDONE\n", encoding="utf-8")
+
+            r_st_a = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "status", "--task-id", task_a, "--wait-seconds", "5"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            r_st_b = subprocess.run(
+                [sys.executable, str(ROOT / "geminidock_win.py"), "status", "--task-id", task_b, "--wait-seconds", "5"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                check=False,
+            )
+            self.assertEqual(json.loads(r_st_a.stdout)["task"]["status"], "done")
+            self.assertEqual(json.loads(r_st_b.stdout)["task"]["status"], "done")
+            for wpid in (int(a_data.get("worker_pid") or 0), int(b_data.get("worker_pid") or 0)):
+                dl = time.monotonic() + 3.0
+                while wpid > 0 and gd.is_pid_alive(wpid) and time.monotonic() < dl:
+                    time.sleep(0.05)
+
+    def test_post_run_audit_detects_scope_violation_redacted_and_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "auditrepo"
+            (repo / "src").mkdir(parents=True)
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "src" / "ok.py").write_text("a = 1\n", encoding="utf-8")
+            (repo / "src" / "other.py").write_text("b = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            baseline = gd.capture_git_baseline(repo)
+            self.assertTrue(baseline["is_git_repo"])
+
+            # 1) Clean edit inside whitelist
+            (repo / "src" / "ok.py").write_text("a = 2\n", encoding="utf-8")
+            a1 = gd.run_post_audit(repo, baseline, allowed_files=["src/ok.py"])
+            self.assertTrue(a1["passed"])
+            self.assertEqual(a1["newly_changed_files"], ["src/ok.py"])
+            self.assertEqual(a1["scope_violations"], [])
+
+            # 2) Out-of-scope edit + [REDACTED] leak
+            (repo / "src" / "other.py").write_text("b = 2\n", encoding="utf-8")
+            (repo / "src" / "ok.py").write_text("token = '[REDACTED]'\n", encoding="utf-8")
+            a2 = gd.run_post_audit(repo, baseline, allowed_files=["src/ok.py"])
+            self.assertFalse(a2["passed"])
+            self.assertEqual(a2["scope_violations"], ["src/other.py"])
+            self.assertEqual(a2["redacted_leak_files"], ["src/ok.py"])
+
+            # 3) Unauthorized git commit changes HEAD
+            subprocess.run(["git", "add", "src/ok.py"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "sneaky"], cwd=str(repo), capture_output=True, check=True)
+            a3 = gd.run_post_audit(repo, baseline, allowed_files=["src/ok.py"])
+            self.assertTrue(a3["head_changed"])
+            self.assertFalse(a3["passed"])
+
+    def test_skill_profiles_auto_mount_and_traversal_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            skills_dir = td_path / "skills"
+            skills_dir.mkdir()
+            (skills_dir / "demo-guard.md").write_text("# Demo Guard\nNever use eval().\n", encoding="utf-8")
+            (skills_dir / "antigravity-offload-rule.md").write_text("# Host template\n", encoding="utf-8")
+
+            old_sk = os.environ.get("GEMINIDOCK_SKILLS_DIR")
+            os.environ["GEMINIDOCK_SKILLS_DIR"] = str(skills_dir)
+            try:
+                avail = gd.list_available_skills()
+                self.assertEqual(avail, ["demo-guard"])
+
+                names, block = gd.load_skill_profiles(["demo-guard"])
+                self.assertEqual(names, ["demo-guard"])
+                self.assertIn("Never use eval().", block)
+
+                with self.assertRaises(ValueError):
+                    gd.load_skill_profiles(["../etc/passwd"])
+                with self.assertRaises(ValueError):
+                    gd.load_skill_profiles(["nonexistent-skill"])
+
+                prompt = gd.build_task_prompt(
+                    task_id="t-sk",
+                    target_dir=td_path,
+                    brief_text="Fix bug",
+                    result_path=td_path / "result.md",
+                    mode="file",
+                    use_gembridge_hint=True,
+                    allowed_files=["src/a.py"],
+                    skills_block=block,
+                )
+                self.assertIn("硬文件白名单", prompt)
+                self.assertIn("`src/a.py`", prompt)
+                self.assertIn("files_patch", prompt)
+                self.assertIn("3 次未解熔断", prompt)
+                self.assertIn("Never use eval().", prompt)
+            finally:
+                if old_sk is None:
+                    os.environ.pop("GEMINIDOCK_SKILLS_DIR", None)
+                else:
+                    os.environ["GEMINIDOCK_SKILLS_DIR"] = old_sk
 
 
 if __name__ == "__main__":
