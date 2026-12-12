@@ -146,13 +146,15 @@ TOOLS = [
     },
     {
         "name": "approve",
-        "description": "响应处于 needs_approval 状态的 Gemini 操作确认卡。硬性安全门禁：必须先向终端用户展示确认卡详情并获得明确同意，再携带 user_confirmed=true 与精确按钮名调用。",
+        "description": "响应处于 needs_approval 状态的 Gemini 操作确认卡。分级自主策略：当 approval.agent_can_decide=true（低风险，如本地 GemBridge 授权/白名单只读或单测）且操作符合当前任务目标时，主控 Agent 可自主决定按钮并带 user_confirmed=true, approved_by='agent', reason='...' 调用；若 risk_level='high'（破坏性删除/远端推送/凭证/账单），底层硬禁 Agent 自动放行，必须问人后带 approved_by='human' 调用（或由 Agent 直接点击拒绝/不允许）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "处于 needs_approval 状态的 task_id"},
-                "button": {"type": "string", "description": "精确按钮名称（例如 允许 / 允许一次 / 拒绝 / Allow once / Deny）"},
-                "user_confirmed": {"type": "boolean", "description": "硬性安全门禁：仅在终端用户明确批准后设为 true"},
+                "button": {"type": "string", "description": "精确按钮名称（例如 允许 / 允许一次 / 始终允许 / 拒绝 / 不允许 / Allow once / Deny）"},
+                "user_confirmed": {"type": "boolean", "description": "确认执行开关：低风险由 Agent 自主评估通过、或高风险经人工明确同意后设为 true"},
+                "approved_by": {"type": "string", "enum": ["human", "agent"], "description": "审批决策方（默认 human；主控 Agent 自主决策低风险卡时传 agent，高危卡将被底层拦截）"},
+                "reason": {"type": "string", "description": "可选：本次放行/拒绝的简短判断依据（记入审计记录）"},
                 "no_wait": {"type": "boolean", "description": "为 true 时点击后拉起独立后台 Watcher 异步续跑（推荐）"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "description": "可选：搭配 no_wait=true 短等 0~25s"},
                 "timeout_min": {"type": "number", "description": "超时时间（分钟），默认 15"},
@@ -463,6 +465,12 @@ def handle_tool_call(name: str, arguments: Dict[str, Any], request_id: Any = Non
             "--timeout",
             str(timeout_min),
         ]
+        approved_by = str(arguments.get("approved_by") or "human").strip().lower()
+        if approved_by in ("human", "agent"):
+            cli_args.extend(["--approved-by", approved_by])
+        reason = str(arguments.get("reason") or "").strip()
+        if reason:
+            cli_args.extend(["--reason", reason])
         if no_wait:
             cli_args.append("--no-wait")
         if wait_seconds > 0:

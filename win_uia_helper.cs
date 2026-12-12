@@ -1109,6 +1109,12 @@ class GeminiUiaHelper
         var sw = Stopwatch.StartNew();
         var uia = CreateUiaNoFocus();
         var root = GetRoot(uia, hwnd);
+        string chatsTopBefore = "";
+        if (!dryRun)
+        {
+            var chatsBefore = ListSidebarChatTitles(uia, root);
+            if (chatsBefore.Count > 0) chatsTopBefore = chatsBefore[0];
+        }
         int readbackLen; bool fgUnchanged; int cloakedAfter; string errMsg;
         int rc = SubmitPromptInternal(uia, root, hwnd, prompt, newChat, requireTaskMode, dryRun, out readbackLen, out fgUnchanged, out cloakedAfter, out errMsg);
         sw.Stop();
@@ -1135,6 +1141,7 @@ class GeminiUiaHelper
             "{\"ok\":true,\"submitted\":true,\"prompt_chars\":" + prompt.Length +
             ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
             ",\"cloaked_after\":" + cloakedAfter + ",\"dispatch_ms\":" + sw.ElapsedMilliseconds +
+            ",\"chats_top_before\":" + JsonStr(chatsTopBefore) +
             ",\"chats_top\":" + JsonStr(chatsTop) + "}"
         );
         return 0;

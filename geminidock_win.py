@@ -667,6 +667,61 @@ def capture_git_baseline(target_dir: Path) -> Dict[str, Any]:
         return {"is_git_repo": False}
 
 
+_CACHE_ARTIFACT_RE = re.compile(
+    r"(?:^|/)(?:__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.vitest)(?:/|$)|\.(?:pyc|pyo|tsbuildinfo)$",
+    re.I,
+)
+
+_APPROVAL_NEGATIVE_BUTTONS = frozenset({
+    "拒绝", "不允许", "取消", "Deny", "Cancel", "Reject", "Don't allow", "No",
+})
+
+_APPROVAL_HIGH_RISK_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("destructive_delete", re.compile(r"(?:\brm\s+-[^\n]*r[^\n]*f|\brm\s+-[^\n]*f[^\n]*r|\bRemove-Item\b[^\n]*-Recurse|\bdel\s+/[sq]|\brmdir\s+/s|\bformat\s+[a-z]:|\bmkfs\b|\bdd\s+if=)", re.I)),
+    ("destructive_git_or_publish", re.compile(r"(?:\bgit\s+push\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[^\n]*f|\bnpm\s+publish\b|\btwine\s+upload\b)", re.I)),
+    ("system_or_registry_mutation", re.compile(r"(?:\breg\s+delete\b|\bshutdown\b|\btaskkill\b|\bStop-Process\b|\bSet-ExecutionPolicy\b)", re.I)),
+    ("remote_code_execution", re.compile(r"(?:curl\b[^\n]*\|\s*(?:sh|bash|iex)|Invoke-Expression|\b-EncodedCommand\b)", re.I)),
+    ("credential_or_billing", re.compile(r"(?:(?:^|[\s/\\`'\"])\.env(?:\.|\b)|\.ssh\b|\bid_rsa\b|\bcredentials\.json\b|\bdelete\s+account\b|\bcredit\s+card\b|\bbilling\b|\bpayment\b)", re.I)),
+)
+
+
+def _is_ignorable_cache_artifact(rel_path: str) -> bool:
+    norm = _normalize_repo_relpath(rel_path)
+    return bool(norm and _CACHE_ARTIFACT_RE.search(norm))
+
+
+def _extract_card_body_for_risk(excerpt: str) -> str:
+    """Focus risk scan on the card text after the latest assistant marker so prompt guardrails aren't misread as card actions."""
+    text = str(excerpt or "")
+    last_pos = -1
+    for marker in ("Gemini 说", "Gemini said"):
+        idx = text.rfind(marker)
+        if idx > last_pos:
+            last_pos = idx + len(marker)
+    if last_pos >= 0:
+        return text[last_pos:].strip()
+    return text[-500:].strip()
+
+
+def classify_approval_risk(excerpt: str, buttons: Optional[List[str]] = None) -> Dict[str, Any]:
+    card_body = _extract_card_body_for_risk(excerpt)
+    reasons: List[str] = []
+    for label, pat in _APPROVAL_HIGH_RISK_RULES:
+        if pat.search(card_body):
+            reasons.append(label)
+    risk_level = "high" if reasons else "low"
+    return {
+        "risk_level": risk_level,
+        "risk_reasons": reasons,
+        "agent_can_decide": risk_level == "low",
+    }
+
+
+def _is_negative_confirm_button(button: str) -> bool:
+    b = (button or "").strip()
+    return any(b.lower() == neg.lower() for neg in _APPROVAL_NEGATIVE_BUTTONS)
+
+
 def _matches_allowed_patterns(rel_path: str, allowed_patterns: List[str]) -> bool:
     norm = _normalize_repo_relpath(rel_path)
     for raw_pat in allowed_patterns:
@@ -855,11 +910,16 @@ def run_post_audit(
                     newly_changed.append(norm)
 
         allowed = [str(x).strip() for x in (allowed_files or []) if str(x).strip()]
+        ignored_cache_files: List[str] = []
         scope_violations: List[str] = []
         if allowed:
             for f in newly_changed:
-                if not _matches_allowed_patterns(f, allowed):
-                    scope_violations.append(f)
+                if _matches_allowed_patterns(f, allowed):
+                    continue
+                if _is_ignorable_cache_artifact(f):
+                    ignored_cache_files.append(f)
+                    continue
+                scope_violations.append(f)
 
         warnings: List[str] = []
         if head_changed:
@@ -874,7 +934,7 @@ def run_post_audit(
             brief_text=effective_brief,
             mode=mode,
             allowed_files=allowed_files,
-            newly_changed=newly_changed,
+            newly_changed=[f for f in newly_changed if f not in ignored_cache_files],
             is_git_repo=True,
         )
 
@@ -885,6 +945,7 @@ def run_post_audit(
             "head_changed": head_changed,
             "changed_files": cur_dirty,
             "newly_changed_files": newly_changed,
+            "ignored_cache_files": ignored_cache_files,
             "diff_stat": diff_stat,
             "scope_violations": scope_violations,
             "redacted_leak_files": redacted_leaks,
@@ -1472,11 +1533,28 @@ def _build_approval_payload(poll: Dict[str, Any]) -> Dict[str, Any]:
     raw_excerpt = str(poll.get("confirm_excerpt") or poll.get("text_tail") or poll.get("reply") or "")
     buttons = poll.get("confirm_buttons")
     btn_list = [str(b) for b in buttons if str(b).strip()] if isinstance(buttons, list) else []
+    redacted_excerpt = redact_sensitive(raw_excerpt[-1200:])
+    risk = classify_approval_risk(redacted_excerpt, btn_list)
+    if risk["agent_can_decide"]:
+        instruction = (
+            "低风险确认卡：主控 Agent（Antigravity 等）可结合当前任务书自行判断并选择按钮"
+            "（常规选 允许一次 / Allow once，受信任本地工具可按需选 始终允许，不符合意图选 拒绝/不允许），"
+            "携带 user_confirmed=true, approved_by='agent' 与 reason 调用 approve 放行。"
+        )
+    else:
+        instruction = (
+            f"高风险确认卡（命中：{', '.join(risk['risk_reasons'])}）：禁止 Agent 自动放行。"
+            "请向终端用户展示确认卡详情，获得明确同意后再带 user_confirmed=true, approved_by='human' 调用 approve；"
+            "或由 Agent 直接点击 拒绝/不允许 终止该操作。"
+        )
     return {
         "detected_at": time.time(),
         "buttons": btn_list,
-        "excerpt": redact_sensitive(raw_excerpt[-1200:]),
-        "instruction": "请先向终端用户展示上方确认卡内容并取得明确同意，再携带 user_confirmed=true 与目标按钮名调用 approve。",
+        "excerpt": redacted_excerpt,
+        "risk_level": risk["risk_level"],
+        "risk_reasons": risk["risk_reasons"],
+        "agent_can_decide": risk["agent_can_decide"],
+        "instruction": instruction,
     }
 
 
@@ -1854,8 +1932,15 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     record["status"] = "running"
     record["dispatched_at"] = time.time()
-    if str(res.get("chats_top") or "").strip():
-        record["chat_title"] = str(res["chats_top"]).strip()
+    prev_top = str(res.get("chats_top_before") or "").strip()
+    after_top = str(res.get("chats_top") or "").strip()
+    if not args.reuse_chat and prev_top and (not after_top or after_top == prev_top):
+        # Sidebar title has not updated to the brand-new chat yet; defer binding until watcher sees the new top title.
+        record["chat_title_before"] = prev_top
+        record["chat_title_pending"] = True
+    elif after_top:
+        record["chat_title"] = after_top
+        record["chat_title_pending"] = False
     set_active_window_task(state_dir, task_id)
 
     watcher_log = state_dir / "logs" / f"{task_id}.log"
@@ -2134,10 +2219,21 @@ def _wait_for_completion(
         last_ui_poll = now
         code, poll = run_helper(["poll-state"], timeout_sec=30.0, state_dir=state_dir)
         if code == 0 and poll.get("ok"):
-            if not record.get("chat_title") and str(poll.get("chats_top") or "").strip():
-                title_now = str(poll["chats_top"]).strip()
+            title_now = str(poll.get("chats_top") or "").strip()
+            prev_before = str(record.get("chat_title_before") or "").strip()
+            need_title_refresh = (not record.get("chat_title")) or bool(record.get("chat_title_pending"))
+            if title_now and need_title_refresh and (not prev_before or title_now.lower() != prev_before.lower()):
                 record["chat_title"] = title_now
-                update_task_record(state_dir, task_id, lambda r: (r.__setitem__("chat_title", title_now) or True) if not r.get("chat_title") else False)
+                record["chat_title_pending"] = False
+
+                def _bind_title(r: Dict[str, Any]) -> bool:
+                    if not r.get("chat_title") or r.get("chat_title_pending"):
+                        r["chat_title"] = title_now
+                        r["chat_title_pending"] = False
+                        return True
+                    return False
+
+                update_task_record(state_dir, task_id, _bind_title)
 
             safety_st = str(poll.get("safety_state") or "ok").strip()
             if safety_st and safety_st != "ok":
@@ -2383,13 +2479,38 @@ def cmd_approve(args: argparse.Namespace) -> int:
         )
         return 2
 
+    approved_by = str(getattr(args, "approved_by", "human") or "human").strip().lower()
+    approval_reason = str(getattr(args, "reason", "") or "").strip()[:300]
+    risk_level = str(approval.get("risk_level") or "").strip().lower()
+    risk_reasons = approval.get("risk_reasons") if isinstance(approval.get("risk_reasons"), list) else []
+    if not risk_level and approval.get("excerpt"):
+        re_eval = classify_approval_risk(str(approval.get("excerpt") or ""), known_buttons)
+        risk_level = re_eval["risk_level"]
+        risk_reasons = re_eval["risk_reasons"]
+    if approved_by == "agent" and risk_level == "high" and not _is_negative_confirm_button(button):
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": 2,
+                    "task_id": args.task_id,
+                    "risk_level": "high",
+                    "risk_reasons": risk_reasons,
+                    "error": f"High-risk confirmation card ({', '.join(risk_reasons)}) cannot be auto-approved by agent. Present the card to the human user and retry with approved_by='human', or reject it.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
     with DispatchLock(state_dir):
         if rec.get("chat_title") and not args.force_current_chat:
             ok_sel, sel_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""))
             if not ok_sel:
                 print(json.dumps({"ok": False, "code": 14, "task_id": args.task_id, "error": f"Refused to click confirm on wrong chat: {sel_detail}"}, ensure_ascii=False, indent=2))
                 return 14
-        code, res = run_helper(["click-confirm", "--button", button], timeout_sec=30.0)
+        code, res = run_helper(["click-confirm", "--button", button], timeout_sec=30.0, state_dir=state_dir)
 
     if code != 0 or not res.get("ok"):
         print(json.dumps({"ok": False, "code": code or 1, "task_id": args.task_id, "helper": res}, ensure_ascii=False, indent=2))
@@ -2401,7 +2522,13 @@ def cmd_approve(args: argparse.Namespace) -> int:
     def _resume_mut(r: Dict[str, Any]) -> bool:
         r["status"] = "running"
         r["worker_token"] = worker_token
-        r["last_approval_action"] = {"button": button, "approved_at": time.time()}
+        r["last_approval_action"] = {
+            "button": button,
+            "approved_by": approved_by,
+            "reason": approval_reason,
+            "risk_level": risk_level or "low",
+            "approved_at": time.time(),
+        }
         r.pop("approval", None)
         r.pop("error", None)
         r.pop("audit", None)
@@ -2720,10 +2847,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_fu.add_argument("--dry-run", action="store_true", help="Verify without clicking Send")
     sp_fu.set_defaults(func=cmd_followup)
 
-    sp_app = sub.add_parser("approve", help="Respond to a needs_approval confirmation card after explicit human confirmation.")
+    sp_app = sub.add_parser("approve", help="Respond to a needs_approval confirmation card (low-risk cards may be decided by agent; high-risk cards require human approval).")
     sp_app.add_argument("--task-id", required=True, help="Task awaiting approval")
-    sp_app.add_argument("--button", required=True, help="Exact confirmation button name (e.g. 允许 / 允许一次 / 拒绝 / Allow once / Deny)")
-    sp_app.add_argument("--user-confirmed", action="store_true", help="Mandatory safety gate: must be true only after human confirmation")
+    sp_app.add_argument("--button", required=True, help="Exact confirmation button name (e.g. 允许 / 允许一次 / 始终允许 / 拒绝 / Allow once / Deny)")
+    sp_app.add_argument("--user-confirmed", action="store_true", help="Mandatory safety confirmation flag")
+    sp_app.add_argument("--approved-by", choices=["human", "agent"], default="human", help="Decision maker for audit trail (agent cannot approve high-risk cards)")
+    sp_app.add_argument("--reason", default="", help="Optional brief audit reason for the approval decision")
     sp_app.add_argument("--timeout", type=float, default=15.0, help="Timeout in minutes")
     sp_app.add_argument("--poll-interval", type=float, default=0.18, help="Polling interval in seconds")
     sp_app.add_argument("--max-nudge", type=int, default=1, help="Auto-nudge count")

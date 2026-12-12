@@ -1604,6 +1604,256 @@ for i in range(20):
             self.assertEqual(len(tasks), 80)
             self.assertFalse((state_dir / "tasks.lock").exists())
 
+    def test_chat_title_deferred_binding_refreshes_from_stale_previous_title(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "proj"
+            target_dir.mkdir()
+            mock_helper = td_path / "mock_helper.py"
+            mock_helper.write_text(
+                """import json, sys
+from pathlib import Path
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "dispatch":
+    # Simulate sidebar lag: top title right after send is still the previous conversation.
+    print(json.dumps({"ok": True, "chats_top_before": "Old Previous Chat", "chats_top": "Old Previous Chat"}))
+elif cmd == "poll-state":
+    # By poll time, Gemini has materialized the real new conversation title.
+    print(json.dumps({"ok": True, "busy": True, "has_confirm_card": False, "chats_top": "Brand New Task Chat", "text_tail": "working"}))
+else:
+    print(json.dumps({"ok": True}))
+""",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            r = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "test title lag",
+                    "--no-wait",
+                    "--wait-seconds",
+                    "1.2",
+                    "--poll-interval",
+                    "0.05",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            data = json.loads(r.stdout)
+            tid = data["task_id"]
+            deadline = time.monotonic() + 3.0
+            rec = {}
+            while time.monotonic() < deadline:
+                rec = gd.reconcile_and_load_task(state_dir, tid) or {}
+                if rec.get("chat_title") == "Brand New Task Chat":
+                    break
+                time.sleep(0.08)
+            try:
+                self.assertEqual(rec.get("chat_title"), "Brand New Task Chat")
+                self.assertFalse(rec.get("chat_title_pending"))
+            finally:
+                if rec.get("worker_pid"):
+                    gd.terminate_pid(int(rec["worker_pid"]))
+
+    def test_audit_ignores_cache_artifacts_without_false_scope_violation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), capture_output=True, check=True)
+            (repo / "src").mkdir()
+            (repo / "src" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), capture_output=True, check=True)
+
+            baseline = gd.capture_git_baseline(repo)
+            (repo / "src" / "ok.py").write_text("x = 2\n", encoding="utf-8")
+            (repo / "__pycache__").mkdir()
+            (repo / "__pycache__" / "ok.cpython-312.pyc").write_bytes(b"\x00\x01")
+            (repo / ".pytest_cache").mkdir()
+            (repo / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
+
+            audit = gd.run_post_audit(repo, baseline, allowed_files=["src/ok.py"])
+            self.assertTrue(audit["passed"], audit)
+            self.assertEqual(audit["scope_violations"], [])
+            self.assertIn("__pycache__/ok.cpython-312.pyc", audit["ignored_cache_files"])
+            self.assertIn(".pytest_cache/README.md", audit["ignored_cache_files"])
+
+    def test_approval_risk_classification_and_agent_auto_approve_guardrail(self) -> None:
+        # Low-risk card even when earlier prompt text mentions forbidden rm -rf / git push guardrails.
+        low_excerpt = (
+            "严禁执行 git commit、git push、rm -rf 等破坏性命令。\n"
+            "Gemini 说\nGembridge\n选择允许 Gemini 在此应用上执行操作，无需再询问。"
+        )
+        r_low = gd.classify_approval_risk(low_excerpt, ["不允许", "允许一次", "始终允许"])
+        self.assertEqual(r_low["risk_level"], "low")
+        self.assertTrue(r_low["agent_can_decide"])
+
+        # High-risk card actually proposing destructive command after assistant marker.
+        high_excerpt = "Gemini 说\n要运行吗：\nrm -rf D:/project/dist && git push --force"
+        r_high = gd.classify_approval_risk(high_excerpt, ["允许一次", "拒绝"])
+        self.assertEqual(r_high["risk_level"], "high")
+        self.assertFalse(r_high["agent_can_decide"])
+        self.assertIn("destructive_delete", r_high["risk_reasons"])
+        self.assertIn("destructive_git_or_publish", r_high["risk_reasons"])
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "proj"
+            target_dir.mkdir()
+            mock_helper = td_path / "mock_helper.py"
+            mock_helper.write_text(
+                """import json, sys
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "click-confirm":
+    btn = sys.argv[sys.argv.index("--button") + 1]
+    print(json.dumps({"ok": True, "clicked": btn, "foreground_unchanged": True}))
+else:
+    print(json.dumps({"ok": True, "busy": False, "has_confirm_card": False, "chats_top": "Risk Chat"}))
+""",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(mock_helper)
+
+            # 1) Agent CAN approve low-risk card.
+            rp_low = target_dir / ".gemini-task" / "t-low" / "result.md"
+            rp_low.parent.mkdir(parents=True, exist_ok=True)
+            rp_low.write_text("ok\nDONE\n", encoding="utf-8")
+            gd.save_task_record(
+                state_dir,
+                "t-low",
+                {
+                    "task_id": "t-low",
+                    "dir": str(target_dir),
+                    "result_path": str(rp_low),
+                    "mode": "file",
+                    "status": "needs_approval",
+                    "approval": {
+                        "buttons": ["不允许", "允许一次", "始终允许"],
+                        "excerpt": low_excerpt,
+                        "risk_level": "low",
+                        "risk_reasons": [],
+                        "agent_can_decide": True,
+                    },
+                },
+            )
+            p_low = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "approve",
+                    "--task-id",
+                    "t-low",
+                    "--button",
+                    "允许一次",
+                    "--user-confirmed",
+                    "--approved-by",
+                    "agent",
+                    "--reason",
+                    "GemBridge local read/write matches task brief",
+                    "--no-wait",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(p_low.returncode, 0, p_low.stdout + p_low.stderr)
+            saved_low = gd.reconcile_and_load_task(state_dir, "t-low")
+            self.assertEqual(saved_low["last_approval_action"]["approved_by"], "agent")
+            self.assertEqual(saved_low["last_approval_action"]["reason"], "GemBridge local read/write matches task brief")
+
+            # 2) Agent is BLOCKED from approving high-risk card positively.
+            rp_high = target_dir / ".gemini-task" / "t-high" / "result.md"
+            rp_high.parent.mkdir(parents=True, exist_ok=True)
+            gd.save_task_record(
+                state_dir,
+                "t-high",
+                {
+                    "task_id": "t-high",
+                    "dir": str(target_dir),
+                    "result_path": str(rp_high),
+                    "mode": "file",
+                    "status": "needs_approval",
+                    "approval": {
+                        "buttons": ["允许一次", "拒绝"],
+                        "excerpt": high_excerpt,
+                        "risk_level": "high",
+                        "risk_reasons": ["destructive_delete", "destructive_git_or_publish"],
+                        "agent_can_decide": False,
+                    },
+                },
+            )
+            p_block = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "approve",
+                    "--task-id",
+                    "t-high",
+                    "--button",
+                    "允许一次",
+                    "--user-confirmed",
+                    "--approved-by",
+                    "agent",
+                    "--no-wait",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(p_block.returncode, 2)
+            self.assertIn("High-risk", p_block.stdout)
+
+            # 3) Agent IS allowed to reject a high-risk card directly.
+            rp_high.write_text("rejected\nDONE\n", encoding="utf-8")
+            p_reject = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "approve",
+                    "--task-id",
+                    "t-high",
+                    "--button",
+                    "拒绝",
+                    "--user-confirmed",
+                    "--approved-by",
+                    "agent",
+                    "--reason",
+                    "Rejected destructive command",
+                    "--no-wait",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(p_reject.returncode, 0, p_reject.stdout + p_reject.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

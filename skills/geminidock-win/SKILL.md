@@ -19,8 +19,9 @@ description: 通过 Windows 后台零抢焦 MCP 工具 geminidock-win，将编�
 4. **同线程追问与急停纠偏**：
    - 完成后补改：`followup(task_id=..., text=..., no_wait=true)`；
    - 运行中方向跑偏需立即改向：`followup(task_id=..., text=..., interrupt=true, no_wait=true)`。
-5. **人工确认门禁（退出码 19 / `needs_approval`）**：
-   - 必须先把 `approval.excerpt` 与 `approval.buttons` 原样展示给终端用户，待用户明确批准后，再带 `user_confirmed: true` 调用 `approve`。
+5. **确认卡分级自主审批（退出码 19 / `needs_approval`）**：
+   - **低风险（`approval.agent_can_decide == true` 且符合当前任务书目标）**：例如本地 GemBridge 工具授权、只读检查或离线单测，主控 Agent 可**直接自行判断并选择合适按钮**（常规优先 `允许一次` / `Allow once`，受信任本地工具可按需选 `始终允许`，不符合意图则点 `不允许` / `拒绝`），携带 `user_confirmed: true, approved_by: "agent", reason: "<判断依据>"` 调用 `approve` 放行，无需打断用户。
+   - **高风险（`approval.risk_level == "high"`，如破坏性删除、远端推送、凭证/账单）或意图模糊**：底层硬禁止 Agent 自动放行；必须先把 `approval.excerpt` 与 `approval.buttons` 原样展示给终端用户，待用户明确批准后再带 `user_confirmed: true, approved_by: "human"` 调用 `approve`（或由主控直接点 `拒绝` / `不允许`）。
 
 ## 退出码速查
 - `0`：正常完成或异步派发成功。
