@@ -9,6 +9,16 @@ Offload well-scoped coding, unit tests, docs, and `git diff` reviews to your sig
 > [!IMPORTANT]
 > **Platform scope**: Built specifically for **Windows 10 / 11 (x64)** and the official [Gemini Desktop app for Windows](https://gemini.google/desktop) (signed in with Task mode enabled). For macOS, see the original [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock).
 
+## Let Your AI Agent Set It Up
+
+If you prefer not to run the steps manually, paste this into Antigravity, Claude Code, Codex, or Cursor:
+
+```text
+Read https://raw.githubusercontent.com/PAImouxing/geminidock-win/main/docs/AGENT_SETUP.md and automatically install, build, and configure GeminiDock-Win on my Windows PC. Pause and give me clear step-by-step instructions whenever a manual UI action is required.
+```
+
+It handles environment checks, cloning, local compilation, unit tests, MCP registration, and optional GemBridge setup automatically, pausing only when a manual UI step (moving Gemini to Virtual Desktop 2 or pairing) is needed.
+
 ## How It Works & Risk Boundaries
 
 - **Not a proxy, zero credential access**: Never intercepts traffic, reads browser cookies, extracts OAuth tokens, or routes requests through third-party relays.

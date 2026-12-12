@@ -9,6 +9,16 @@
 > [!IMPORTANT]
 > **平台范围**：本项目只面向 **Windows 10 / 11 (x64)** 和官方 [Gemini Windows 桌面端](https://gemini.google/desktop)（需已登录且界面有「任务 / Task」模式）。macOS 用户请直接用原版 [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)。
 
+## 让 AI 帮着装
+
+不想手动敲命令，直接把下面这句话发给你的 Antigravity、Claude Code、Codex 或 Cursor：
+
+```text
+请阅读 https://raw.githubusercontent.com/PAImouxing/geminidock-win/main/docs/AGENT_SETUP.md 并按步骤在当前 Windows 电脑上帮我自动安装、编译和配置 GeminiDock-Win；遇到需要我手动操作的步骤时停下来一步步指导我。
+```
+
+它会自动跑完环境检查、克隆、本机编译、单元测试、MCP 注册和可选的 GemBridge 安装；只有把 Gemini 拖到虚拟桌面 2、配对授权这类需要你动手点的步骤才会停下来提示。
+
 ## 工作原理与风控边界
 
 很多人看到这类工具第一反应是担心封号或者是不是反代。说清楚它做了什么、没做什么：
