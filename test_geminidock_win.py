@@ -2127,6 +2127,289 @@ else:
             self.assertIn("dispatch", subcmds)
             self.assertIn("poll-state", subcmds)
 
+    def test_cancel_preserves_already_done_task_and_clears_active_window(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            target_dir = root / "repo"
+            task_id = "20261212-done-race"
+            result_path = target_dir / ".gemini-task" / task_id / "result.md"
+            result_path.parent.mkdir(parents=True, exist_ok=True)
+            result_path.write_text("Completed cleanly\nDONE\n", encoding="utf-8")
+
+            gd.save_task_record(
+                state_dir,
+                task_id,
+                {
+                    "task_id": task_id,
+                    "dir": str(target_dir),
+                    "mode": "file",
+                    "result_path": str(result_path),
+                    "status": "running",
+                    "created_at": time.time(),
+                },
+            )
+            gd.set_active_window_task(state_dir, task_id)
+
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "cancel",
+                    "--task-id",
+                    task_id,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            self.assertTrue(out["ok"])
+            self.assertTrue(out.get("already_done"))
+            self.assertEqual(out["status"], "done")
+            self.assertEqual(gd.load_tasks(state_dir)[task_id]["status"], "done")
+            self.assertEqual(gd.get_active_window_task(state_dir), "")
+
+    def test_provisional_prompt_chat_title_refreshes_to_final_title(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            target_dir = root / "repo"
+            target_dir.mkdir()
+            helper = root / "mock_helper.py"
+            poll_count_file = root / "poll_count.txt"
+            helper.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "from pathlib import Path",
+                        "sub = sys.argv[1] if len(sys.argv) > 1 else ''",
+                        f"cnt_p = Path({repr(str(poll_count_file))})",
+                        "if sub == 'dispatch':",
+                        "    print(json.dumps({'ok': True, 'submitted': True, 'chats_top_before': 'Old Chat', 'chats_top': '[NEW_TASK_ISOLATION id=xyz] 请忽略本窗口此前任何无关历史上下文'}))",
+                        "    sys.exit(0)",
+                        "if sub == 'poll-state':",
+                        "    n = int(cnt_p.read_text(encoding='utf-8')) if cnt_p.exists() else 0",
+                        "    n += 1",
+                        "    cnt_p.write_text(str(n), encoding='utf-8')",
+                        "    if n == 1:",
+                        "        print(json.dumps({'ok': True, 'busy': True, 'has_confirm_card': False, 'confirm_buttons': [], 'safety_state': 'ok', 'chats_top': '[NEW_TASK_ISOLATION id=xyz] 请忽略本窗口此前任何无关历史上下文'}))",
+                        "    else:",
+                        "        print(json.dumps({'ok': True, 'busy': False, 'has_confirm_card': False, 'confirm_buttons': [], 'safety_state': 'ok', 'reply': 'Title updated ok', 'text_tail': 'Title updated ok', 'chats_top': 'Coco Pipeline Refactoring Task'}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(helper)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "test provisional title",
+                    "--mode",
+                    "ui",
+                    "--poll-interval",
+                    "0.05",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            data = json.loads(p.stdout)
+            rec = gd.load_tasks(state_dir)[data["task_id"]]
+            self.assertEqual(rec.get("chat_title"), "Coco Pipeline Refactoring Task")
+            self.assertFalse(rec.get("chat_title_pending"))
+            self.assertEqual(gd.get_active_window_task(state_dir), "")
+
+    def test_watcher_writes_nonempty_log_heartbeat_and_clears_active_window_on_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            target_dir = root / "repo"
+            target_dir.mkdir()
+            helper = root / "mock_helper.py"
+            helper.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "sub = sys.argv[1] if len(sys.argv) > 1 else ''",
+                        "if sub == 'dispatch':",
+                        "    print(json.dumps({'ok': True, 'submitted': True, 'chats_top_before': 'Prev', 'chats_top': 'WatcherLogChat'}))",
+                        "    sys.exit(0)",
+                        "if sub == 'poll-state':",
+                        "    print(json.dumps({'ok': True, 'busy': True, 'has_confirm_card': False, 'confirm_buttons': [], 'safety_state': 'ok', 'chats_top': 'WatcherLogChat'}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(helper)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "watcher heartbeat log test",
+                    "--mode",
+                    "file",
+                    "--no-wait",
+                    "--poll-interval",
+                    "0.05",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            dispatched = json.loads(p.stdout)
+            task_id = dispatched["task_id"]
+            result_path = Path(dispatched["result_path"])
+
+            # Wait briefly so watcher emits at least one heartbeat before DONE.
+            time.sleep(0.5)
+            result_path.write_text("Done summary\nDONE\n", encoding="utf-8")
+
+            st = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "status",
+                    "--task-id",
+                    task_id,
+                    "--wait-seconds",
+                    "10",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
+            st_data = json.loads(st.stdout)
+            self.assertEqual(st_data["task"]["status"], "done")
+            self.assertTrue(st_data["task"].get("result_ready"))
+            self.assertGreater(float(st_data["task"].get("heartbeat_at") or 0.0), 0.0)
+            self.assertEqual(gd.get_active_window_task(state_dir), "")
+            log_file = state_dir / "logs" / f"{task_id}.log"
+            self.assertTrue(log_file.exists())
+            log_text = log_file.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("started mode=file", log_text)
+            self.assertIn("committed status=done", log_text)
+
+    def test_check_reports_existing_chat_view_state_and_soft_health_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            (state_dir / "helper_metrics.json").write_text(
+                json.dumps([{"subcmd": "poll-state", "duration_ms": 520.0} for _ in range(5)]),
+                encoding="utf-8",
+            )
+            helper = root / "mock_helper.py"
+            helper.write_text(
+                "\n".join(
+                    [
+                        "import json",
+                        "print(json.dumps({'ok': True, 'minimized': False, 'editor_found': True, 'task_button_state': 'missing', 'chat_button_state': 'missing', 'is_task_mode': False, 'gemini_memory_mb': 1350.0}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(helper)
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "check",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["window_view_state"], "existing_chat")
+            self.assertTrue(out["ready_for_dispatch"])
+            hints = out.get("health_hints") or []
+            self.assertTrue(any("520.0ms" in h for h in hints))
+            self.assertTrue(any("1350.0MB" in h for h in hints))
+            self.assertTrue(any("existing chat" in h for h in hints))
+
+    def test_prune_old_task_dirs_keeps_recent_and_preserves_running_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            target_dir = root / "repo"
+            task_root = target_dir / ".gemini-task"
+            task_root.mkdir(parents=True)
+
+            # Create 5 old completed dirs + 1 running dir that is oldest.
+            base_ts = time.time() - 1000
+            for idx in range(6):
+                tid = f"task-{idx}"
+                d = task_root / tid
+                d.mkdir()
+                f = d / "result.md"
+                f.write_text("ok\nDONE\n", encoding="utf-8")
+                os.utime(d, (base_ts + idx * 10, base_ts + idx * 10))
+                gd.save_task_record(
+                    state_dir,
+                    tid,
+                    {
+                        "task_id": tid,
+                        "dir": str(target_dir),
+                        "status": "running" if idx == 0 else "done",
+                    },
+                )
+
+            removed = gd.prune_old_task_dirs(target_dir, keep_recent=2, state_dir=state_dir)
+            self.assertEqual(removed, 3)
+            remaining = sorted(p.name for p in task_root.iterdir() if p.is_dir())
+            # task-0 (running) must be preserved, plus newest 2 completed (task-4, task-5).
+            self.assertEqual(remaining, ["task-0", "task-4", "task-5"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

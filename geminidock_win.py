@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import statistics
 import subprocess
@@ -50,6 +51,25 @@ SLOW_POLL_MEDIAN_MS = 8000.0
 SLOW_TIMEOUT_STREAK = 2
 MAX_TOTAL_NUDGES_HARD_CAP = 4
 MAX_PROGRESS_EXTENSIONS = 2
+WATCHER_HEARTBEAT_INTERVAL_SEC = 15.0
+TASK_DIR_KEEP_RECENT = 10
+SOFT_POLL_HINT_MS = 400.0
+SOFT_MEMORY_HINT_MB = 1200.0
+TERMINAL_TASK_STATUSES = frozenset({"done", "cancelled", "failed", "stalled", "timeout", "blocked_safety"})
+_PROVISIONAL_TITLE_PREFIXES = (
+    "[NEW_TASK_ISOLATION",
+    "[FOLLOWUP",
+    "[STEER",
+)
+
+
+def _is_provisional_chat_title(title: str) -> bool:
+    """Detect temporary sidebar titles truncated straight from our injected isolation/followup prompt."""
+    clean = str(title or "").strip()
+    if not clean:
+        return False
+    upper = clean.upper()
+    return any(upper.startswith(prefix) for prefix in _PROVISIONAL_TITLE_PREFIXES)
 
 _SENSITIVE_PATH_PATTERNS = (
     re.compile(r"(?:^|[\\/])\.env(?:$|\.)", re.I),
@@ -1255,8 +1275,71 @@ def set_active_window_task(state_dir: Path, task_id: str) -> None:
     update_safety_state(state_dir, lambda d: d.__setitem__("active_window_task_id", str(task_id or "")))
 
 
+def clear_active_window_task_if_matches(state_dir: Path, task_id: str) -> None:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+
+    def _clear(d: Dict[str, Any]) -> None:
+        if str(d.get("active_window_task_id") or "").strip() == tid:
+            d["active_window_task_id"] = ""
+
+    update_safety_state(state_dir, _clear)
+
+
 def get_active_window_task(state_dir: Path) -> str:
     return str(load_safety_state(state_dir).get("active_window_task_id") or "")
+
+
+def prune_old_task_dirs(
+    target_dir: Path,
+    keep_recent: int = TASK_DIR_KEEP_RECENT,
+    state_dir: Optional[Path] = None,
+    exclude_task_id: str = "",
+) -> int:
+    """Safely prune completed `.gemini-task/<task_id>` directories beyond keep_recent."""
+    root = target_dir / ".gemini-task"
+    if not root.exists() or not root.is_dir():
+        return 0
+    keep = max(1, int(keep_recent))
+    active_ids: set[str] = set()
+    if exclude_task_id:
+        active_ids.add(str(exclude_task_id))
+    if state_dir is not None:
+        try:
+            for tid, rec in load_tasks(state_dir).items():
+                if isinstance(rec, dict) and rec.get("status") in ("running", "needs_approval", "auditing"):
+                    active_ids.add(str(tid))
+        except Exception:
+            pass
+
+    candidates: List[Tuple[float, Path]] = []
+    try:
+        for child in root.iterdir():
+            if not child.is_dir():
+                continue
+            if child.name in active_ids:
+                continue
+            try:
+                mtime = float(child.stat().st_mtime)
+            except OSError:
+                continue
+            candidates.append((mtime, child))
+    except OSError:
+        return 0
+
+    if len(candidates) <= keep:
+        return 0
+    # Keep the newest `keep` completed task folders; delete oldest ones first.
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    removed = 0
+    for _, old_dir in candidates[keep:]:
+        try:
+            shutil.rmtree(old_dir, ignore_errors=False)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def _get_min_send_interval_sec() -> float:
@@ -1396,6 +1479,7 @@ def _reconcile_task_unlocked(rec: Dict[str, Any]) -> bool:
 
 
 def reconcile_and_load_task(state_dir: Path, task_id: str) -> Optional[Dict[str, Any]]:
+    reconciled_terminal = False
     with StateFileLock(state_dir):
         tasks = _load_tasks_unlocked(state_dir)
         rec = tasks.get(task_id)
@@ -1405,7 +1489,11 @@ def reconcile_and_load_task(state_dir: Path, task_id: str) -> Optional[Dict[str,
             rec["updated_at"] = time.time()
             tasks[task_id] = rec
             _write_tasks_unlocked(state_dir, tasks)
-        return dict(rec)
+            reconciled_terminal = str(rec.get("status") or "") in TERMINAL_TASK_STATUSES
+        result = dict(rec)
+    if reconciled_terminal:
+        clear_active_window_task_if_matches(state_dir, task_id)
+    return result
 
 
 def reconcile_and_load_all_tasks(state_dir: Path) -> Dict[str, Any]:
@@ -1434,6 +1522,7 @@ def _spawn_detached_watcher(
     """Spawn a detached Windows background watcher that never inherits MCP stdout."""
     cmd = [
         sys.executable,
+        "-u",
         str(Path(__file__).resolve()),
         "--state-dir",
         str(state_dir),
@@ -1454,6 +1543,7 @@ def _spawn_detached_watcher(
     child_env = os.environ.copy()
     child_env["PYTHONUTF8"] = "1"
     child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUNBUFFERED"] = "1"
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
     creationflags = 0
@@ -1566,11 +1656,14 @@ def _finalize_task_execution(
                 task_id,
                 lambda r: (
                     r.__setitem__("status", "done")
+                    or r.__setitem__("phase", "done")
                     or r.__setitem__("finished_at", now_ts)
                     or r.__setitem__("audit", audit)
                     or True
                 ),
             )
+            clear_active_window_task_if_matches(state_dir, task_id)
+            prune_old_task_dirs(target_dir, state_dir=state_dir, exclude_task_id=task_id)
             view = _poll_task_view(state_dir, task_id, wait_seconds=0.0)
             payload: Dict[str, Any] = {
                 "ok": True,
@@ -1696,7 +1789,11 @@ def _build_approval_payload(poll: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _select_task_chat_if_needed(chat_title: str, state_dir: Optional[Path] = None) -> Tuple[bool, str]:
+def _select_task_chat_if_needed(
+    chat_title: str,
+    state_dir: Optional[Path] = None,
+    task_id: str = "",
+) -> Tuple[bool, str]:
     title = (chat_title or "").strip()
     if not title:
         return True, "no_recorded_title"
@@ -1705,6 +1802,20 @@ def _select_task_chat_if_needed(chat_title: str, state_dir: Optional[Path] = Non
         top = str(poll.get("chats_top") or "").strip()
         if top and top.lower() == title.lower():
             return True, "already_top_chat"
+        if (
+            top
+            and _is_provisional_chat_title(title)
+            and not _is_provisional_chat_title(top)
+            and state_dir is not None
+            and task_id
+            and get_active_window_task(state_dir) == task_id
+        ):
+            update_task_record(
+                state_dir,
+                task_id,
+                lambda r: (r.__setitem__("chat_title", top) or r.__setitem__("chat_title_pending", False) or True),
+            )
+            return True, f"provisional_resolved:{top}"
     sel_code, sel = run_helper(["select-chat", "--title", title], timeout_sec=30.0, state_dir=state_dir)
     if sel_code == 0 and sel.get("ok"):
         return True, f"selected:{sel.get('selected', title)}"
@@ -1715,9 +1826,46 @@ def cmd_check(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir)
     code, data = run_helper(["check"], state_dir=state_dir)
     if isinstance(data, dict):
-        data["safety"] = get_safety_summary(state_dir)
-        data["helper_health"] = get_helper_health_summary(state_dir)
+        safety = get_safety_summary(state_dir)
+        health = get_helper_health_summary(state_dir)
+        data["safety"] = safety
+        data["helper_health"] = health
         data["available_skills"] = list_available_skills()
+
+        if not data.get("ok"):
+            view_state = "unavailable"
+        elif data.get("minimized"):
+            view_state = "minimized"
+        elif data.get("is_task_mode"):
+            view_state = "new_chat_task_mode"
+        elif str(data.get("task_button_state") or "") == "missing" and data.get("editor_found"):
+            view_state = "existing_chat"
+        else:
+            view_state = "new_chat_dialog_mode"
+        data["window_view_state"] = view_state
+        data["ready_for_dispatch"] = bool(
+            data.get("ok")
+            and not data.get("minimized")
+            and not safety.get("cooldown_active")
+            and view_state in ("new_chat_task_mode", "new_chat_dialog_mode", "existing_chat")
+        )
+
+        hints: List[str] = []
+        poll_med = float(health.get("poll_median_ms") or 0.0)
+        mem_mb = float(data.get("gemini_memory_mb") or 0.0)
+        if poll_med >= SOFT_POLL_HINT_MS:
+            hints.append(
+                f"UIA poll median {poll_med}ms >= {int(SOFT_POLL_HINT_MS)}ms; consider restarting Gemini.exe when idle to keep polling snappy."
+            )
+        if mem_mb >= SOFT_MEMORY_HINT_MB:
+            hints.append(
+                f"Gemini.exe memory {mem_mb}MB >= {int(SOFT_MEMORY_HINT_MB)}MB; consider restarting Gemini.exe when idle."
+            )
+        if view_state == "existing_chat":
+            hints.append(
+                "Gemini window is currently on an existing chat; dispatch will automatically open a new Task-mode chat."
+            )
+        data["health_hints"] = hints
     print(json.dumps(data, ensure_ascii=False, indent=2))
     return code
 
@@ -1976,12 +2124,19 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         return 0
 
     record["status"] = "running"
+    record["phase"] = "running"
     record["dispatched_at"] = time.time()
     prev_top = str(res.get("chats_top_before") or "").strip()
     after_top = str(res.get("chats_top") or "").strip()
     if not args.reuse_chat and prev_top and (not after_top or after_top == prev_top):
         # Sidebar title has not updated to the brand-new chat yet; defer binding until watcher sees the new top title.
         record["chat_title_before"] = prev_top
+        record["chat_title_pending"] = True
+    elif not args.reuse_chat and after_top and _is_provisional_chat_title(after_top):
+        # Sidebar initially shows truncated prompt text; keep it as fallback but wait for Gemini's final short title.
+        record["chat_title"] = after_top
+        if prev_top:
+            record["chat_title_before"] = prev_top
         record["chat_title_pending"] = True
     elif after_top:
         record["chat_title"] = after_top
@@ -2080,6 +2235,45 @@ def _wait_for_completion(
 
     last_artifact_mtime, last_result_size = _latest_task_artifact_stamp(result_path)
     last_progress_mono = 0.0
+    last_heartbeat_mono = 0.0
+    last_ui_busy: Optional[bool] = None
+
+    def _wlog(msg: str) -> None:
+        if emit_stdout:
+            return
+        try:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            sys.stderr.write(f"[{ts}] [watcher task={task_id}] {msg}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+    def _touch_heartbeat(phase: str, ui_busy: Optional[bool] = None, extra_fields: Optional[Dict[str, Any]] = None) -> None:
+        nonlocal last_heartbeat_mono, last_ui_busy
+        now_hb = time.monotonic()
+        last_heartbeat_mono = now_hb
+        if ui_busy is not None:
+            last_ui_busy = ui_busy
+
+        def _hb_mut(r: Dict[str, Any]) -> bool:
+            if worker_token and r.get("worker_token") != worker_token:
+                return False
+            if r.get("status") != "running":
+                return False
+            r["phase"] = phase
+            r["heartbeat_at"] = time.time()
+            if ui_busy is not None:
+                r["ui_busy"] = bool(ui_busy)
+            if extra_fields:
+                for k, v in extra_fields.items():
+                    r[k] = v
+            return True
+
+        updated = update_task_record(state_dir, task_id, _hb_mut)
+        if updated is not None:
+            record.update(updated)
+
+    _wlog(f"started mode={mode} timeout_min={timeout_min} poll_sec={poll_sec}")
 
     def _commit(status: str, extra: Optional[Dict[str, Any]] = None) -> bool:
         def _mut(r: Dict[str, Any]) -> bool:
@@ -2088,7 +2282,8 @@ def _wait_for_completion(
             if r.get("status") == "cancelled":
                 return False
             r["status"] = status
-            if status in ("done", "stalled", "timeout", "failed", "cancelled", "blocked_safety"):
+            r["phase"] = status
+            if status in TERMINAL_TASK_STATUSES:
                 r["finished_at"] = time.time()
             if status != "running":
                 r.pop("worker_pid", None)
@@ -2103,6 +2298,15 @@ def _wait_for_completion(
         updated = update_task_record(state_dir, task_id, _mut)
         if updated is not None:
             record.update(updated)
+            if status in TERMINAL_TASK_STATUSES:
+                clear_active_window_task_if_matches(state_dir, task_id)
+                if status == "done" and mode == "file":
+                    prune_old_task_dirs(
+                        Path(str(record.get("dir") or result_path.parent)),
+                        state_dir=state_dir,
+                        exclude_task_id=task_id,
+                    )
+            _wlog(f"committed status={status}")
             return True
         return False
 
@@ -2145,6 +2349,8 @@ def _wait_for_completion(
                 idle_strikes = 0
 
         if mode == "file" and result_is_done(result_path):
+            _wlog("result.md DONE detected; entering auditing phase")
+            _touch_heartbeat("auditing", ui_busy=False, extra_fields={"result_ready": True})
             audit = run_post_audit(
                 Path(str(record.get("dir") or result_path.parent)),
                 record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None,
@@ -2188,19 +2394,31 @@ def _wait_for_completion(
         if code == 0 and poll.get("ok"):
             title_now = str(poll.get("chats_top") or "").strip()
             prev_before = str(record.get("chat_title_before") or "").strip()
-            need_title_refresh = (not record.get("chat_title")) or bool(record.get("chat_title_pending"))
-            if title_now and need_title_refresh and (not prev_before or title_now.lower() != prev_before.lower()):
+            cur_title = str(record.get("chat_title") or "").strip()
+            need_title_refresh = (
+                (not cur_title)
+                or bool(record.get("chat_title_pending"))
+                or _is_provisional_chat_title(cur_title)
+            )
+            if (
+                title_now
+                and need_title_refresh
+                and not _is_provisional_chat_title(title_now)
+                and (not prev_before or title_now.lower() != prev_before.lower())
+            ):
                 record["chat_title"] = title_now
                 record["chat_title_pending"] = False
 
                 def _bind_title(r: Dict[str, Any]) -> bool:
-                    if not r.get("chat_title") or r.get("chat_title_pending"):
+                    existing = str(r.get("chat_title") or "").strip()
+                    if not existing or r.get("chat_title_pending") or _is_provisional_chat_title(existing):
                         r["chat_title"] = title_now
                         r["chat_title_pending"] = False
                         return True
                     return False
 
                 update_task_record(state_dir, task_id, _bind_title)
+                _wlog(f"bound final chat_title={title_now!r}")
 
             safety_st = str(poll.get("safety_state") or "ok").strip()
             if safety_st and safety_st != "ok":
@@ -2244,6 +2462,9 @@ def _wait_for_completion(
                 return ERR_NEEDS_APPROVAL
 
             busy = bool(poll.get("busy"))
+            if last_ui_busy is None or busy != last_ui_busy or (time.monotonic() - last_heartbeat_mono) >= WATCHER_HEARTBEAT_INTERVAL_SEC:
+                _touch_heartbeat("running", ui_busy=busy)
+                _wlog(f"heartbeat phase=running ui_busy={busy}")
             last_tail = redact_sensitive(str(poll.get("reply") or poll.get("text_tail") or ""))
             if busy:
                 idle_strikes = 0
@@ -2473,7 +2694,9 @@ def cmd_approve(args: argparse.Namespace) -> int:
 
     with DispatchLock(state_dir):
         if rec.get("chat_title") and not args.force_current_chat:
-            ok_sel, sel_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""), state_dir=state_dir)
+            ok_sel, sel_detail = _select_task_chat_if_needed(
+                str(rec.get("chat_title") or ""), state_dir=state_dir, task_id=args.task_id
+            )
             if not ok_sel:
                 print(json.dumps({"ok": False, "code": 14, "task_id": args.task_id, "error": f"Refused to click confirm on wrong chat: {sel_detail}"}, ensure_ascii=False, indent=2))
                 return 14
@@ -2513,17 +2736,61 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "code": 2, "error": f"Unknown task_id: {args.task_id}"}, ensure_ascii=False))
         return 2
 
+    rp_str = str(rec.get("result_path") or "")
+    mode = str(rec.get("mode") or "file")
+    if rec.get("status") == "done" or (mode == "file" and rp_str and result_is_done(Path(rp_str))):
+        audit = ensure_task_audit(state_dir, args.task_id)
+        clear_active_window_task_if_matches(state_dir, args.task_id)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "task_id": args.task_id,
+                    "status": "done",
+                    "already_done": True,
+                    "worker_killed": False,
+                    "audit": audit,
+                    "stop_helper": {"ok": True, "skipped": True, "reason": "already_done"},
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
     old_pid = int(rec.get("worker_pid") or 0)
     worker_killed = terminate_pid(old_pid) if old_pid > 0 else False
 
     def _cancel_mut(r: Dict[str, Any]) -> bool:
+        if r.get("status") == "done":
+            return False
         r["status"] = "cancelled"
+        r["phase"] = "cancelled"
         r["finished_at"] = time.time()
         r.pop("worker_pid", None)
         r.pop("approval", None)
         return True
 
-    update_task_record(state_dir, args.task_id, _cancel_mut)
+    updated = update_task_record(state_dir, args.task_id, _cancel_mut)
+    clear_active_window_task_if_matches(state_dir, args.task_id)
+    if updated and updated.get("status") == "done":
+        audit = ensure_task_audit(state_dir, args.task_id)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "task_id": args.task_id,
+                    "status": "done",
+                    "already_done": True,
+                    "worker_killed": worker_killed,
+                    "audit": audit,
+                    "stop_helper": {"ok": True, "skipped": True, "reason": "already_done"},
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
 
     stop_res: Dict[str, Any] = {"ok": False, "skipped": True}
     try:
@@ -2603,7 +2870,9 @@ def cmd_followup(args: argparse.Namespace) -> int:
                 print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
                 return ERR_SAFETY_BLOCK
         if rec.get("chat_title") and not args.force_current_chat:
-            ok_sel, chat_switch_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""), state_dir=state_dir)
+            ok_sel, chat_switch_detail = _select_task_chat_if_needed(
+                str(rec.get("chat_title") or ""), state_dir=state_dir, task_id=args.task_id
+            )
             if not ok_sel:
                 print(
                     json.dumps(
