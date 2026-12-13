@@ -58,7 +58,7 @@ Gemini 桌面端的任务模式目前不能单独调思考强度（effort），�
   "gemini_memory_mb": 732.5,
   "safety": { "cooldown_active": false, "safety_state": "ok" },
   "helper_health": { "poll_median_ms": 109.0, "slow_warning": false },
-  "available_skills": ["coco-backend-guard", "coco-vitest-handoff"]
+  "available_skills": ["my-project-guard"]
 }
 
 [2] Running zero-submit --dry-run background dispatch test...

@@ -415,10 +415,18 @@ class FileLock:
         self._mutex_handle: Optional[int] = None
 
     def _win_mutex_name(self) -> str:
+        # Derive the name from the (always-existing) parent directory, never from the lock file itself:
+        # resolving a file that is being deleted can flip between 8.3 short and long paths
+        # (e.g. C:\Users\RUNNER~1 vs C:\Users\runneradmin), which would hand two processes different mutexes.
+        parent = os.path.abspath(str(self.lock_path.parent))
         try:
-            canon = os.path.normcase(str(self.lock_path.resolve()))
-        except OSError:
-            canon = os.path.normcase(str(self.lock_path))
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.GetLongPathNameW(parent, buf, 32768)
+            if 0 < n < 32768:
+                parent = buf.value
+        except Exception:
+            pass
+        canon = os.path.normcase(os.path.join(parent, self.lock_path.name))
         digest = hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
         return f"Local\\GeminiDockWinLock_{digest}"
 

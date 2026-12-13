@@ -1137,6 +1137,8 @@ else:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=20,
             )
@@ -1447,6 +1449,8 @@ else:
                     [sys.executable, str(ROOT / "geminidock_win.py"), "--state-dir", str(state_dir), "followup", "--task-id", "t-steer", "--text", "change plan", "--no-wait"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     env=env,
                     timeout=15,
                 )
@@ -1458,6 +1462,8 @@ else:
                     [sys.executable, str(ROOT / "geminidock_win.py"), "--state-dir", str(state_dir), "followup", "--task-id", "t-steer", "--text", "switch to vitest", "--interrupt", "--no-wait"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     env=env,
                     timeout=20,
                 )
@@ -1532,6 +1538,8 @@ else:
                 ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "setup-agent.ps1"), "-Agent", "codex", "-ConfigPath", str(codex_toml)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
@@ -1545,6 +1553,8 @@ else:
                 ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "setup-agent.ps1"), "-Agent", "codex", "-ConfigPath", str(codex_toml)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
@@ -1563,6 +1573,8 @@ else:
                 ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "setup-agent.ps1"), "-Agent", "codex", "-DryRun", "-InstallSkill"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
@@ -1593,6 +1605,8 @@ for i in range(20):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 for idx in range(4)
             ]
@@ -1649,6 +1663,8 @@ else:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=20,
             )
@@ -1666,8 +1682,14 @@ else:
                 self.assertEqual(rec.get("chat_title"), "Brand New Task Chat")
                 self.assertFalse(rec.get("chat_title_pending"))
             finally:
-                if rec.get("worker_pid"):
-                    gd.terminate_pid(int(rec["worker_pid"]))
+                wpid = int(rec.get("worker_pid") or data.get("worker_pid") or 0)
+                if wpid:
+                    gd.terminate_pid(wpid)
+                    # TerminateProcess is async; wait for real exit so the watcher releases its log handle before temp cleanup.
+                    exit_deadline = time.monotonic() + 5.0
+                    while gd.is_pid_alive(wpid) and time.monotonic() < exit_deadline:
+                        time.sleep(0.05)
+                    time.sleep(0.1)
 
     def test_audit_ignores_cache_artifacts_without_false_scope_violation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1774,6 +1796,8 @@ else:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=15,
             )
@@ -1821,6 +1845,8 @@ else:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=15,
             )
@@ -1849,6 +1875,8 @@ else:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
                 timeout=15,
             )

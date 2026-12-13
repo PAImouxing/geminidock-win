@@ -56,7 +56,7 @@ With `Gemini.exe` expanded on Virtual Desktop 2, run the dry-run probe from Desk
   "gemini_memory_mb": 732.5,
   "safety": { "cooldown_active": false, "safety_state": "ok" },
   "helper_health": { "poll_median_ms": 109.0, "slow_warning": false },
-  "available_skills": ["coco-backend-guard", "coco-vitest-handoff"]
+  "available_skills": ["my-project-guard"]
 }
 
 [2] Running zero-submit --dry-run background dispatch test...

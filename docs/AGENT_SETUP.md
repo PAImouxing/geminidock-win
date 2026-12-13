@@ -34,7 +34,7 @@
    powershell -ExecutionPolicy Bypass -File "$InstallDir\build.ps1"
    python "$InstallDir\test_geminidock_win.py"
    ```
-   - 确认输出 `Build succeeded` 与 `Ran 26 tests ... OK`（全部通过）。
+   - 确认输出 `Build succeeded`，且单测末尾为 `OK`（全部通过）。
 
 ---
 
