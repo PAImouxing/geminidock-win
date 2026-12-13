@@ -2054,6 +2054,79 @@ else:
                     break
                 time.sleep(0.05)
 
+    def test_sync_ui_mode_uses_single_track_without_holding_dispatch_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "repo"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            lock_seen_free = td_path / "lock_free.flag"
+            helper = td_path / "mock_sync_ui_helper.py"
+            helper.write_text(
+                "\n".join(
+                    [
+                        "import json, pathlib, sys",
+                        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+                        f"lock_path = pathlib.Path({str(state_dir / 'dispatch.lock')!r})",
+                        f"flag_path = pathlib.Path({str(lock_seen_free)!r})",
+                        "if cmd == 'dispatch-watch':",
+                        "    print(json.dumps({'ok': False, 'code': 2, 'error': 'dispatch-watch must not be called'}))",
+                        "    sys.exit(2)",
+                        "if cmd == 'dispatch':",
+                        "    print(json.dumps({'ok': True, 'dispatch_ms': 12, 'foreground_unchanged': True, 'cloaked_after': 2, 'chats_top_before': 'Old', 'chats_top': 'SyncUiChat'}))",
+                        "    sys.exit(0)",
+                        "if cmd == 'poll-state':",
+                        "    if not lock_path.exists():",
+                        "        flag_path.write_text('free', encoding='utf-8')",
+                        "    print(json.dumps({'ok': True, 'busy': False, 'has_confirm_card': False, 'confirm_buttons': [], 'safety_state': 'ok', 'reply': 'Review summary ok', 'text_tail': 'Review summary ok', 'chats_top': 'SyncUiChat'}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(helper)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+
+            p = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "sync ui mode review",
+                    "--mode",
+                    "ui",
+                    "--poll-interval",
+                    "0.05",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            data = json.loads(p.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(data["status"], "done")
+            self.assertEqual(data["result"], "Review summary ok")
+            # DispatchLock must already be released during poll-state waiting.
+            self.assertTrue(lock_seen_free.exists())
+            rec = gd.load_tasks(state_dir)[data["task_id"]]
+            self.assertEqual(rec.get("chat_title"), "SyncUiChat")
+            # Helper metrics must record both dispatch and poll-state calls.
+            metrics = json.loads((state_dir / "helper_metrics.json").read_text(encoding="utf-8"))
+            subcmds = {m.get("subcmd") for m in metrics}
+            self.assertIn("dispatch", subcmds)
+            self.assertIn("poll-state", subcmds)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

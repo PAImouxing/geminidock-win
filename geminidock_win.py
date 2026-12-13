@@ -1030,9 +1030,9 @@ def record_helper_metric(
             )
             items = items[-HELPER_METRICS_MAX_ENTRIES:]
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
+            tmp = p.parent / f"helper_metrics.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
             tmp.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(p)
+            os.replace(str(tmp), str(p))
     except Exception:
         pass
 
@@ -1056,7 +1056,7 @@ def get_helper_health_summary(state_dir: Path) -> Dict[str, Any]:
     recent_poll = poll_ms[-SLOW_POLL_WINDOW:]
     median_ms = round(statistics.median(recent_poll), 1) if recent_poll else 0.0
 
-    recent_dispatch = [m for m in items if m.get("subcmd") in ("dispatch", "dispatch-watch")][-SLOW_TIMEOUT_STREAK:]
+    recent_dispatch = [m for m in items if m.get("subcmd") == "dispatch"][-SLOW_TIMEOUT_STREAK:]
     timeout_streak = (
         len(recent_dispatch)
         if len(recent_dispatch) >= SLOW_TIMEOUT_STREAK and all(bool(m.get("timed_out")) for m in recent_dispatch)
@@ -1696,16 +1696,16 @@ def _build_approval_payload(poll: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _select_task_chat_if_needed(chat_title: str) -> Tuple[bool, str]:
+def _select_task_chat_if_needed(chat_title: str, state_dir: Optional[Path] = None) -> Tuple[bool, str]:
     title = (chat_title or "").strip()
     if not title:
         return True, "no_recorded_title"
-    code, poll = run_helper(["poll-state"], timeout_sec=30.0)
+    code, poll = run_helper(["poll-state"], timeout_sec=30.0, state_dir=state_dir)
     if code == 0 and poll.get("ok"):
         top = str(poll.get("chats_top") or "").strip()
         if top and top.lower() == title.lower():
             return True, "already_top_chat"
-    sel_code, sel = run_helper(["select-chat", "--title", title], timeout_sec=30.0)
+    sel_code, sel = run_helper(["select-chat", "--title", title], timeout_sec=30.0, state_dir=state_dir)
     if sel_code == 0 and sel.get("ok"):
         return True, f"selected:{sel.get('selected', title)}"
     return False, str(sel.get("error") or f"Failed to select chat: {title}")
@@ -1938,100 +1938,6 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     if not args.dry_run:
         save_task_record(state_dir, task_id, record)
-
-    helper = get_helper_bin()
-    use_single_proc_watch = (
-        not args.dry_run
-        and not args.no_wait
-        and args.mode == "ui"
-        and helper.suffix.lower() == ".exe"
-    )
-
-    if use_single_proc_watch:
-        watch_args = [
-            "dispatch-watch",
-            "--prompt-file",
-            str(prompt_file),
-            "--mode",
-            "ui",
-            "--result-file",
-            str(result_path),
-            "--new-chat" if not args.reuse_chat else "--no-new-chat",
-            "--require-task-mode" if args.require_task_mode else "--no-require-task-mode",
-            "--timeout-sec",
-            str(max(10.0, args.timeout * 60.0)),
-            "--poll-ms",
-            str(max(80, int(args.poll_interval * 1000))),
-        ]
-        with DispatchLock(state_dir):
-            blocked_payload, _ = enforce_send_pacing_and_cooldown(state_dir)
-            if blocked_payload is not None:
-                record["status"] = "blocked_safety"
-                record["error"] = blocked_payload["error"]
-                save_task_record(state_dir, task_id, record)
-                print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
-                return ERR_SAFETY_BLOCK
-            code, res = run_helper(watch_args, timeout_sec=max(60.0, args.timeout * 60.0 + 30.0))
-        if code == ERR_SAFETY_BLOCK or (res.get("safety_state") and res.get("safety_state") != "ok"):
-            trip = record_safety_trip(state_dir, str(res.get("safety_state") or "rate_limited"), str(res.get("safety_reason") or res.get("error") or ""))
-            record["status"] = "blocked_safety"
-            record["safety"] = trip
-            record["error"] = trip["safety_reason"]
-            save_task_record(state_dir, task_id, record)
-            print(json.dumps({"ok": False, "code": ERR_SAFETY_BLOCK, "task_id": task_id, "status": "blocked_safety", "safety": trip}, ensure_ascii=False, indent=2))
-            return ERR_SAFETY_BLOCK
-        if code == ERR_NEEDS_APPROVAL or res.get("needs_approval"):
-            approval = _build_approval_payload(res)
-            record["status"] = "needs_approval"
-            record["approval"] = approval
-            save_task_record(state_dir, task_id, record)
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "code": ERR_NEEDS_APPROVAL,
-                        "task_id": task_id,
-                        "status": "needs_approval",
-                        "approval": approval,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return ERR_NEEDS_APPROVAL
-        if code != 0 or not res.get("ok"):
-            record["status"] = "failed"
-            record["error"] = redact_sensitive(str(res.get("error", "Helper dispatch-watch failed")))
-            save_task_record(state_dir, task_id, record)
-            print(json.dumps({"ok": False, "code": code, "task_id": task_id, "helper": res}, ensure_ascii=False, indent=2))
-            return code or 1
-        reply_text = redact_sensitive(str(res.get("result") or "").strip())
-        result_path.write_text(reply_text + ("\n" if reply_text.endswith("DONE") else "\nDONE\n"), encoding="utf-8")
-        audit = run_post_audit(target_dir, git_baseline, allowed_files, result_path=result_path, brief_text=brief_text, mode=args.mode)
-        record["status"] = "done"
-        record["finished_at"] = time.time()
-        record["audit"] = audit
-        save_task_record(state_dir, task_id, record)
-        set_active_window_task(state_dir, task_id)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "task_id": task_id,
-                    "status": "done",
-                    "result_path": str(result_path),
-                    "dispatch_ms": res.get("dispatch_ms"),
-                    "total_ms": res.get("total_ms"),
-                    "foreground_unchanged": res.get("foreground_unchanged"),
-                    "cloaked_after": res.get("cloaked_after"),
-                    "audit": audit,
-                    "result": reply_text,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
 
     helper_args = [
         "dispatch",
@@ -2567,7 +2473,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
 
     with DispatchLock(state_dir):
         if rec.get("chat_title") and not args.force_current_chat:
-            ok_sel, sel_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""))
+            ok_sel, sel_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""), state_dir=state_dir)
             if not ok_sel:
                 print(json.dumps({"ok": False, "code": 14, "task_id": args.task_id, "error": f"Refused to click confirm on wrong chat: {sel_detail}"}, ensure_ascii=False, indent=2))
                 return 14
@@ -2622,7 +2528,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     stop_res: Dict[str, Any] = {"ok": False, "skipped": True}
     try:
         with DispatchLock(state_dir, timeout_sec=10.0):
-            _, stop_res = run_helper(["stop"], timeout_sec=15.0)
+            _, stop_res = run_helper(["stop"], timeout_sec=15.0, state_dir=state_dir)
     except Exception as exc:
         stop_res = {"ok": False, "error": str(exc)}
 
@@ -2697,7 +2603,7 @@ def cmd_followup(args: argparse.Namespace) -> int:
                 print(json.dumps(blocked_payload, ensure_ascii=False, indent=2))
                 return ERR_SAFETY_BLOCK
         if rec.get("chat_title") and not args.force_current_chat:
-            ok_sel, chat_switch_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""))
+            ok_sel, chat_switch_detail = _select_task_chat_if_needed(str(rec.get("chat_title") or ""), state_dir=state_dir)
             if not ok_sel:
                 print(
                     json.dumps(

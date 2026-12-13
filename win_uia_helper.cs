@@ -13,10 +13,9 @@ using UIAutomationClient;
 /// Uses CUIAutomation8 (IUIAutomation2) with AutoSetFocus = 0 so Chromium/Electron Gemini.exe
 /// stays silently in background or Virtual Desktop 2 without activating or switching desktops.
 ///
-/// Optimized single-process fast path:
+/// Optimized stateless UIA primitives:
 ///   - Adaptive 30-50ms readiness polling (eliminates fixed sleep overhead)
 ///   - Skips redundant "New chat" clicks when already on a clean blank Task page
-///   - Single-process `dispatch-watch` eliminates repeated .NET CLR cold-starts during polling
 ///   - Extracts clean assistant reply after "Gemini 说" / "Gemini said"
 ///
 /// Exit codes:
@@ -25,11 +24,7 @@ using UIAutomationClient;
 ///  11 : Gemini.exe window not found or minimized
 ///  12 : failed to confirm/switch to Task mode
 ///  14 : failed to locate input editor or submit prompt
-///  16 : generation stopped before DONE appeared
 ///  18 : active generation/task in progress (stop button visible)
-///  19 : waiting for human approval on confirmation card
-///  20 : blocked by safety/auth/captcha/rate-limit state
-///  124: timeout
 /// </summary>
 class GeminiUiaHelper
 {
@@ -39,11 +34,7 @@ class GeminiUiaHelper
     private const int ERR_NO_WINDOW = 11;
     private const int ERR_TASK_MODE = 12;
     private const int ERR_INPUT_SUBMIT = 14;
-    private const int ERR_STALLED = 16;
     private const int ERR_BUSY = 18;
-    private const int ERR_NEEDS_APPROVAL = 19;
-    private const int ERR_SAFETY_BLOCK = 20;
-    private const int ERR_TIMEOUT = 124;
 
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);
@@ -97,7 +88,7 @@ class GeminiUiaHelper
         Console.OutputEncoding = Encoding.UTF8;
         if (args.Length == 0)
         {
-            WriteJsonError(ERR_ARGS, "Missing subcommand. Expected: check | ensure-task-mode | new-chat | list-chats | select-chat | dispatch | dispatch-watch | poll-state | stop | click-confirm | dump");
+            WriteJsonError(ERR_ARGS, "Missing subcommand. Expected: check | new-chat | list-chats | select-chat | dispatch | poll-state | stop | click-confirm | dump");
             return ERR_ARGS;
         }
 
@@ -110,8 +101,6 @@ class GeminiUiaHelper
             {
                 case "check":
                     return CmdCheck();
-                case "ensure-task-mode":
-                    return CmdEnsureTaskMode();
                 case "new-chat":
                     return CmdNewChat(GetBool(opts, "require-task-mode", true));
                 case "list-chats":
@@ -124,16 +113,6 @@ class GeminiUiaHelper
                         GetBool(opts, "new-chat", true),
                         GetBool(opts, "require-task-mode", true),
                         GetBool(opts, "dry-run", false)
-                    );
-                case "dispatch-watch":
-                    return CmdDispatchWatch(
-                        GetStr(opts, "prompt-file", ""),
-                        GetStr(opts, "mode", "file"),
-                        GetStr(opts, "result-file", ""),
-                        GetBool(opts, "new-chat", true),
-                        GetBool(opts, "require-task-mode", true),
-                        GetDouble(opts, "timeout-sec", 900.0),
-                        GetInt(opts, "poll-ms", 180)
                     );
                 case "poll-state":
                     return CmdPollState();
@@ -623,32 +602,6 @@ class GeminiUiaHelper
         return reply;
     }
 
-    private static bool TextEndsWithDone(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return false;
-        var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-        for (int i = lines.Length - 1; i >= 0; i--)
-        {
-            string ln = lines[i].Trim();
-            if (ln.Length == 0) continue;
-            return string.Equals(ln, "DONE", StringComparison.Ordinal);
-        }
-        return false;
-    }
-
-    private static bool FileEndsWithDone(string path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
-        try
-        {
-            return TextEndsWithDone(File.ReadAllText(path, Encoding.UTF8));
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
     private static int SubmitPromptInternal(
         IUIAutomation2 uia,
         IUIAutomationElement root,
@@ -852,38 +805,6 @@ class GeminiUiaHelper
         sb.Append("}");
         Console.WriteLine(sb.ToString());
         return minimized ? ERR_NO_WINDOW : 0;
-    }
-
-    private static int CmdEnsureTaskMode()
-    {
-        IntPtr hwnd; int pid; bool minimized; int cloaked;
-        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
-        {
-            WriteJsonError(ERR_NO_WINDOW, minimized ? "Gemini.exe is minimized; restore it (can remain in Virtual Desktop 2)." : "Gemini.exe window not found.");
-            return ERR_NO_WINDOW;
-        }
-
-        IntPtr fgBefore = GetForegroundWindow();
-        var uia = CreateUiaNoFocus();
-        var root = GetRoot(uia, hwnd);
-        bool waitedReload;
-        if (!WaitForPageReadyInternal(uia, root, hwnd, 20000, out waitedReload))
-        {
-            WriteJsonError(ERR_TASK_MODE, "Gemini page stayed blank/unresponsive for 20s (page_blank_timeout).");
-            return ERR_TASK_MODE;
-        }
-        string detail;
-        bool ok = EnsureTaskModeInternal(uia, root, out detail);
-        IntPtr fgAfter = GetForegroundWindow();
-
-        if (!ok)
-        {
-            WriteJsonError(ERR_TASK_MODE, "Failed to switch to Task mode: " + detail);
-            return ERR_TASK_MODE;
-        }
-
-        Console.WriteLine("{\"ok\":true,\"detail\":" + JsonStr(detail) + ",\"waited_for_reload\":" + (waitedReload ? "true" : "false") + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
-        return 0;
     }
 
     private static int CmdNewChat(bool requireTaskMode)
@@ -1292,220 +1213,6 @@ class GeminiUiaHelper
         return 0;
     }
 
-    /// <summary>
-    /// High-speed single-process dispatch + watch:
-    /// Avoids repeated .NET CLR cold-starts and 4-second polling sleeps.
-    /// Returns within ~150-200ms of DONE appearing in result.md or assistant reply.
-    /// </summary>
-    private static int CmdDispatchWatch(
-        string promptFile,
-        string mode,
-        string resultFile,
-        bool newChat,
-        bool requireTaskMode,
-        double timeoutSec,
-        int pollMs)
-    {
-        if (string.IsNullOrWhiteSpace(promptFile) || !File.Exists(promptFile))
-        {
-            WriteJsonError(ERR_ARGS, "Prompt file not found: " + promptFile);
-            return ERR_ARGS;
-        }
-
-        string prompt = File.ReadAllText(promptFile, Encoding.UTF8).Trim();
-        if (string.IsNullOrEmpty(prompt))
-        {
-            WriteJsonError(ERR_ARGS, "Prompt file is empty.");
-            return ERR_ARGS;
-        }
-
-        IntPtr hwnd; int pid; bool minimized; int cloaked;
-        if (!TryFindGeminiWindow(out hwnd, out pid, out minimized, out cloaked) || minimized)
-        {
-            WriteJsonError(ERR_NO_WINDOW, minimized ? "Gemini.exe is minimized; restore it (can remain in Virtual Desktop 2)." : "Gemini.exe window not found.");
-            return ERR_NO_WINDOW;
-        }
-
-        var totalSw = Stopwatch.StartNew();
-        var uia = CreateUiaNoFocus();
-        var root = GetRoot(uia, hwnd);
-
-        // Snapshot previous reply before sending so we detect genuinely new output.
-        string prevReply = "";
-        if (!newChat && mode == "ui")
-        {
-            prevReply = ExtractLatestAssistantReply(ExtractAllVisibleText(uia, root, 16000));
-        }
-
-        int readbackLen; bool fgUnchanged; int cloakedAfter; string errMsg;
-        int rc = SubmitPromptInternal(uia, root, hwnd, prompt, newChat, requireTaskMode, false, out readbackLen, out fgUnchanged, out cloakedAfter, out errMsg);
-        long dispatchMs = totalSw.ElapsedMilliseconds;
-        if (rc != 0)
-        {
-            WriteJsonError(rc, errMsg);
-            return rc;
-        }
-
-        int stepMs = Math.Max(80, Math.Min(pollMs, 1000));
-        long deadlineMs = (long)(Math.Max(10.0, timeoutSec) * 1000.0);
-        bool sawBusy = false;
-        int idleAfterReply = 0;
-        long lastUiCheckMs = 0;
-        string lastReply = "";
-
-        while (totalSw.ElapsedMilliseconds < deadlineMs)
-        {
-            if (mode == "file")
-            {
-                // Ultra-fast filesystem check (~0.1ms, zero UIA overhead).
-                if (FileEndsWithDone(resultFile))
-                {
-                    string content = File.ReadAllText(resultFile, Encoding.UTF8);
-                    Console.WriteLine(
-                        "{\"ok\":true,\"mode\":\"file\",\"dispatch_ms\":" + dispatchMs +
-                        ",\"total_ms\":" + totalSw.ElapsedMilliseconds +
-                        ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
-                        ",\"cloaked_after\":" + cloakedAfter +
-                        ",\"result\":" + JsonStr(content) + "}"
-                    );
-                    return 0;
-                }
-
-                // Periodically check UI stop button every 2.5s only to detect premature stall.
-                if (totalSw.ElapsedMilliseconds - lastUiCheckMs >= 2500)
-                {
-                    lastUiCheckMs = totalSw.ElapsedMilliseconds;
-                    bool busyNow = FindButtonByNames(uia, root, StopBtnNames, true) != null;
-                    if (busyNow)
-                    {
-                        sawBusy = true;
-                        idleAfterReply = 0;
-                    }
-                    else if (sawBusy || totalSw.ElapsedMilliseconds - dispatchMs > 8000)
-                    {
-                        var confirmBtns = FindConfirmButtons(uia, root);
-                        string visibleNow = ExtractAllVisibleText(uia, root, 16000);
-                        string safetyStateNow; string safetyReasonNow;
-                        DetectSafetyState(visibleNow, FindEditor(uia, root) != null, out safetyStateNow, out safetyReasonNow);
-                        if (safetyStateNow != "ok")
-                        {
-                            Console.WriteLine(
-                                "{\"ok\":false,\"code\":" + ERR_SAFETY_BLOCK +
-                                ",\"safety_state\":" + JsonStr(safetyStateNow) +
-                                ",\"safety_reason\":" + JsonStr(safetyReasonNow) +
-                                ",\"error\":" + JsonStr("Safety stop: " + safetyReasonNow) + "}"
-                            );
-                            return ERR_SAFETY_BLOCK;
-                        }
-                        string confirmExcerpt;
-                        if (DetectConfirmCard(visibleNow, confirmBtns, out confirmExcerpt))
-                        {
-                            Console.WriteLine(
-                                "{\"ok\":false,\"code\":" + ERR_NEEDS_APPROVAL +
-                                ",\"needs_approval\":true,\"error\":\"Waiting for human approval on confirmation card.\"" +
-                                ",\"confirm_buttons\":" + JsonStrArray(confirmBtns) +
-                                ",\"confirm_excerpt\":" + JsonStr(confirmExcerpt) + "}"
-                            );
-                            return ERR_NEEDS_APPROVAL;
-                        }
-                        idleAfterReply++;
-                        if (idleAfterReply >= 2)
-                        {
-                            // Final check on file before declaring stalled.
-                            if (FileEndsWithDone(resultFile)) continue;
-                            WriteJsonError(ERR_STALLED, "Generation stopped before DONE appeared in result.md");
-                            return ERR_STALLED;
-                        }
-                    }
-                }
-                Thread.Sleep(stepMs);
-                continue;
-            }
-
-            // UI mode: fast loop checking stop_button and clean assistant reply.
-            bool busy = FindButtonByNames(uia, root, StopBtnNames, true) != null;
-            if (busy)
-            {
-                sawBusy = true;
-                idleAfterReply = 0;
-                Thread.Sleep(stepMs);
-                continue;
-            }
-
-            // Not busy: inspect safety state and confirmation card first, then latest assistant reply.
-            string fullText = ExtractAllVisibleText(uia, root, 16000);
-            string uiSafetyState; string uiSafetyReason;
-            DetectSafetyState(fullText, FindEditor(uia, root) != null, out uiSafetyState, out uiSafetyReason);
-            if (uiSafetyState != "ok")
-            {
-                Console.WriteLine(
-                    "{\"ok\":false,\"code\":" + ERR_SAFETY_BLOCK +
-                    ",\"safety_state\":" + JsonStr(uiSafetyState) +
-                    ",\"safety_reason\":" + JsonStr(uiSafetyReason) +
-                    ",\"error\":" + JsonStr("Safety stop: " + uiSafetyReason) + "}"
-                );
-                return ERR_SAFETY_BLOCK;
-            }
-            var uiConfirmBtns = FindConfirmButtons(uia, root);
-            string uiConfirmExcerpt;
-            if (DetectConfirmCard(fullText, uiConfirmBtns, out uiConfirmExcerpt))
-            {
-                Console.WriteLine(
-                    "{\"ok\":false,\"code\":" + ERR_NEEDS_APPROVAL +
-                    ",\"needs_approval\":true,\"error\":\"Waiting for human approval on confirmation card.\"" +
-                    ",\"confirm_buttons\":" + JsonStrArray(uiConfirmBtns) +
-                    ",\"confirm_excerpt\":" + JsonStr(uiConfirmExcerpt) + "}"
-                );
-                return ERR_NEEDS_APPROVAL;
-            }
-            string reply = ExtractLatestAssistantReply(fullText);
-            bool hasNewReply = !string.IsNullOrEmpty(reply) && !string.Equals(reply, prevReply, StringComparison.Ordinal);
-
-            if (hasNewReply && TextEndsWithDone(reply))
-            {
-                // Instant return the moment DONE lands and stop button is gone!
-                Console.WriteLine(
-                    "{\"ok\":true,\"mode\":\"ui\",\"dispatch_ms\":" + dispatchMs +
-                    ",\"total_ms\":" + totalSw.ElapsedMilliseconds +
-                    ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
-                    ",\"cloaked_after\":" + cloakedAfter +
-                    ",\"result\":" + JsonStr(reply) + "}"
-                );
-                return 0;
-            }
-
-            if (hasNewReply && (sawBusy || totalSw.ElapsedMilliseconds - dispatchMs > 2500))
-            {
-                if (string.Equals(reply, lastReply, StringComparison.Ordinal))
-                {
-                    idleAfterReply++;
-                    // Reply unchanged for 2 consecutive non-busy polls (~360ms) -> completed.
-                    if (idleAfterReply >= 2)
-                    {
-                        Console.WriteLine(
-                            "{\"ok\":true,\"mode\":\"ui\",\"dispatch_ms\":" + dispatchMs +
-                            ",\"total_ms\":" + totalSw.ElapsedMilliseconds +
-                            ",\"foreground_unchanged\":" + (fgUnchanged ? "true" : "false") +
-                            ",\"cloaked_after\":" + cloakedAfter +
-                            ",\"result\":" + JsonStr(reply) + "}"
-                        );
-                        return 0;
-                    }
-                }
-                else
-                {
-                    lastReply = reply;
-                    idleAfterReply = 0;
-                }
-            }
-
-            Thread.Sleep(stepMs);
-        }
-
-        WriteJsonError(ERR_TIMEOUT, "Timed out waiting for completion after " + timeoutSec + "s");
-        return ERR_TIMEOUT;
-    }
-
     private static int CmdPollState()
     {
         IntPtr hwnd; int pid; bool minimized; int cloaked;
@@ -1708,18 +1415,6 @@ class GeminiUiaHelper
         string v;
         if (!opts.TryGetValue(key, out v)) return def;
         return v.Equals("true", StringComparison.OrdinalIgnoreCase) || v == "1";
-    }
-
-    private static double GetDouble(Dictionary<string, string> opts, string key, double def)
-    {
-        string v; double d;
-        return (opts.TryGetValue(key, out v) && double.TryParse(v, out d)) ? d : def;
-    }
-
-    private static int GetInt(Dictionary<string, string> opts, string key, int def)
-    {
-        string v; int n;
-        return (opts.TryGetValue(key, out v) && int.TryParse(v, out n)) ? n : def;
     }
 
     private static void WriteJsonError(int code, string message)
