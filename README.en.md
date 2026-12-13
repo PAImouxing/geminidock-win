@@ -1,61 +1,95 @@
-[简体中文](README.md) | **English**
+<div align="center">
 
 # geminidock-win
 
-Turn the official Windows Gemini Desktop app (Task mode) into a background CLI and Stdio MCP server for Antigravity, Claude Code, Codex, and Cursor.
+**Turn the official Windows Gemini Desktop app (Task mode) into a zero-focus-steal, zero-credential background CLI & MCP subagent**
 
-Offload well-scoped coding, unit tests, docs, and `git diff` reviews to your signed-in Gemini Desktop window while your primary agent keeps working. Results land in `.gemini-task/`, and your main agent reviews the final `git diff`. No cookie scraping, no private API proxying, no focus stealing, and no clipboard clobbering.
+Async task offloading for **Antigravity · Claude Code · Codex · Cursor**
+
+[![Release](https://img.shields.io/github/v/release/PAImouxing/geminidock-win?style=flat-square&color=blue)](https://github.com/PAImouxing/geminidock-win/releases)
+[![Windows CI](https://img.shields.io/github/actions/workflow/status/PAImouxing/geminidock-win/ci.yml?style=flat-square&label=Windows%20CI)](https://github.com/PAImouxing/geminidock-win/actions/workflows/ci.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square)](https://github.com/PAImouxing/geminidock-win)
+[![Python](https://img.shields.io/badge/Python-3.9%2B%20%28Zero%20Deps%29-3776AB?style=flat-square)](https://www.python.org/)
+[![MCP](https://img.shields.io/badge/MCP-Stdio%20JSON--RPC-orange?style=flat-square)](https://modelcontextprotocol.io)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
+
+[简体中文](README.md) · **English** · [AI Auto-Setup Guide](docs/AGENT_SETUP.md) · [Releases](https://github.com/PAImouxing/geminidock-win/releases)
+
+</div>
+
+---
+
+Offload well-scoped coding, unit tests, documentation, and `git diff` reviews to your signed-in `Gemini.exe` parked on Virtual Desktop 2 while your primary agent keeps working. Results land in `.gemini-task/` with an automatic post-run `git diff` audit so your primary agent simply reviews the diff and closes out. **No cookie scraping, no private API proxy, no focus stealing, no desktop switching, and no clipboard clobbering.**
 
 > [!IMPORTANT]
 > **Platform scope**: Built specifically for **Windows 10 / 11 (x64)** and the official [Gemini Desktop app for Windows](https://gemini.google/desktop) (signed in with Task mode enabled). For macOS, see the original [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock).
 
-## Let Your AI Agent Set It Up
+## Key Capabilities
 
-If you prefer not to run the steps manually, paste this into Antigravity, Claude Code, Codex, or Cursor:
+- **True Zero-Focus-Steal Automation**: Uses native `CUIAutomation8` (`IUIAutomation2.AutoSetFocus = 0`) so typing, mode toggling, and button clicks stay silent on Virtual Desktop 2—including 20s cold-reload hydration wait and automatic Chat → Task mode switching.
+- **Async Watcher + Concurrency Isolation**: `no_wait: true` spawns a detached background watcher tracking `result.md`. Same-directory writes are mutually excluded by default while cross-project tasks and read-only reviews run concurrently; supports mid-run `followup(interrupt=true)` steering and ownership-checked timeout Stop.
+- **Risk-Tiered Confirmation Gate**: Pauses cleanly on permission cards (exit code `19`). Low-risk cards allow host-agent approval (`approved_by="agent"`), while high-risk actions (destructive deletes, `git push`, credentials, billing) are hard-blocked at the CLI layer unless confirmed with `approved_by="human"`.
+- **Post-Run `git diff` Audit + Static Guardrail CI**: Captures a git baseline before dispatch and checks `allowed_files` violations, unauthorized commits, and `[REDACTED]` leaks on completion (ignoring cache artifacts like `__pycache__` / `.vitest`) with read-only `quality_warnings`. No prebuilt binaries committed—compiled locally with built-in `csc.exe` and verified on `windows-latest` CI.
+
+## 30-Second Setup: Let Your AI Agent Install It
+
+Paste this prompt into Antigravity, Claude Code, Codex, or Cursor:
 
 ```text
 Read https://raw.githubusercontent.com/PAImouxing/geminidock-win/main/docs/AGENT_SETUP.md and automatically install, build, and configure GeminiDock-Win on my Windows PC. Pause and give me clear step-by-step instructions whenever a manual UI action is required.
 ```
 
-It handles environment checks, cloning, local compilation, unit tests, MCP registration, and optional GemBridge setup automatically, pausing only when a manual UI step (moving Gemini to Virtual Desktop 2 or pairing) is needed.
+It automates environment checks, cloning, local compilation, unit tests, MCP registration, and optional GemBridge setup, pausing only for manual UI actions (parking Gemini on Virtual Desktop 2 or pairing).
 
-## How It Works & Risk Boundaries
+## Architecture
 
-- **Not a proxy, zero credential access**: Never intercepts traffic, reads browser cookies, extracts OAuth tokens, or routes requests through third-party relays.
-- **Pure local UI Automation**: Uses Windows native `CUIAutomation8` (`IUIAutomation2.AutoSetFocus = 0`) to write prompts and click Send directly inside your local `Gemini.exe` window—no `SetForegroundWindow`, no cursor hijacking, no clipboard touch.
-- **Reasonable use**:
-  - Use at a normal personal pace within your subscription limits—do not rotate multiple accounts or run high-frequency unattended scraping;
-  - Enforces a default `4s` minimum interval between real sends and trips a safety cooldown on captchas, auth walls, or rate limits;
-  - Provided strictly as a local desktop helper; no guarantee is made regarding future third-party service policies or quota rules.
+```mermaid
+flowchart LR
+    Host["Desktop 1: Host Agent<br/>(Antigravity / Claude / Codex / Cursor)"]
+    MCP["mcp_server.py<br/>(Stdio JSON-RPC 2.0)"]
+    Core["geminidock_win.py<br/>(Kernel Mutex · Async Watcher · Risk Gate · Diff Audit)"]
+    UIA["gemini-uia-helper.exe<br/>(Stateless CUIAutomation8 · AutoSetFocus=0)"]
+    Gem["Desktop 2: Official Gemini.exe<br/>(Task Mode · Background Silent)"]
+    Bridge["Optional: GemBridge Remote MCP<br/>(Local Repo Edit & Pre-Edit Snapshots)"]
 
-## What to Offload vs. Keep in Your Main Agent
+    Host <-->|"MCP Tools"| MCP
+    MCP <--> Core
+    Core -->|"Atomic UIA Primitives"| UIA
+    UIA -.->|"Silent Input / Poll / Click"| Gem
+    Gem -.->|"Read/Write Code & result.md"| Bridge
+```
 
-Gemini Desktop Task mode does not expose reasoning-effort controls. Picking the right split saves quota without creating rework:
+- **Zero credential access**: Never intercepts traffic, reads browser cookies, extracts OAuth tokens, or routes requests through third-party relays.
+- **Account safety**: Enforces a default `4s` minimum send interval and trips a protective cooldown (exit code `20`) on captchas, auth walls, or rate limits. Use within normal personal subscription limits.
 
-| Good fit for geminidock-win | Better kept in your primary agent |
+## What to Offload vs. Keep in Your Primary Agent
+
+Gemini Desktop Task mode does not expose reasoning-effort controls. Choosing the right split saves quota without rework:
+
+| Good fit for `geminidock-win` | Keep in your primary agent (Antigravity / Claude / Codex) |
 | :--- | :--- |
-| Single-file or whitelisted multi-file edits, feature wiring, clear bug fixes | Large cross-module refactors or greenfield architecture |
+| Single-file or whitelisted multi-file features, wiring, clear bug fixes | Large cross-module refactors or greenfield architecture |
 | Unit tests, type annotations, comments, documentation | Deep multi-layer race condition debugging |
-| Read-only Code Review via `git_diff_cwd` | Host network/auth commands (`npm install`, `git push`, `ssh`) |
+| Read-only Code Review via `git_diff_cwd` (`mode="ui"`) | Host network/auth commands (`npm install`, `git push`, `ssh`) |
 | Codebase reading, log triage, structural summaries | Tightly coupled mainline work needing continuous context |
 
-## What It Looks Like
+## Live Output (`doctor.ps1 -DryRunTest`)
 
-With `Gemini.exe` expanded on Virtual Desktop 2, run the dry-run probe from Desktop 1:
+With `Gemini.exe` expanded on Virtual Desktop 2, run the zero-submit probe from Desktop 1:
 
 ```text
 > powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -DryRunTest
 
-[1] Checking Gemini.exe window & Task mode (read-only)...
+[1] Checking Gemini.exe window, Task mode & health (read-only)...
 {
   "ok": true,
   "in_other_virtual_desktop": true,
   "editor_placeholder": "Describe a task",
   "is_task_mode": true,
   "busy": false,
-  "gemini_memory_mb": 732.5,
+  "gemini_memory_mb": 788.0,
   "safety": { "cooldown_active": false, "safety_state": "ok" },
-  "helper_health": { "poll_median_ms": 109.0, "slow_warning": false },
+  "helper_health": { "poll_median_ms": 110.0, "slow_warning": false },
   "available_skills": ["my-project-guard"]
 }
 
@@ -72,29 +106,13 @@ With `Gemini.exe` expanded on Virtual Desktop 2, run the dry-run probe from Desk
 Doctor Summary: PASS=10 WARN=0 FAIL=0
 ```
 
-`foreground_unchanged: true` confirms your active window stayed put; `cloaked_after: 2` confirms Gemini stayed on Virtual Desktop 2. `--dry-run` fills the prompt, confirms the Send button lights up, and clears the editor without sending.
+`foreground_unchanged: true` proves your active window stayed put; `cloaked_after: 2` confirms Gemini remained on Virtual Desktop 2. `--dry-run` fills the prompt, verifies the Send button activates, and clears the editor without sending.
 
-## Why It's Built This Way
+## Quick Start (4 Manual Steps)
 
-1. **`CUIAutomation8` with `AutoSetFocus = 0`, no synthetic input.** Keeping `AutoSetFocus = 0` lets typing, mode toggling, and button clicks happen silently in the background so Desktop 1 stays uninterrupted.
-2. **Fire-and-poll instead of blocking for 15 minutes.** `no_wait: true` spawns a detached background watcher tracking `result.md` while your host polls `status`. Same-directory file-mode writes are mutually excluded by default; cross-project tasks and read-only reviews run concurrently without watchers misreading another task's window; on timeout, the watcher safely clicks Stop only when it still owns the active window.
-3. **Stop and ask a human on confirmation cards.** When Gemini pops up an action prompt (`Do you want to run` / `Allow once`), the watcher halts with exit code `19` instead of nudging it as stalled. Resuming requires `approve` with `user_confirmed: true` and an allowlisted button name.
-4. **Verify the repo after `DONE`, not just the model's summary.** Each dispatch captures a git baseline (`HEAD` and dirty files). On completion, a post-run audit checks `newly_changed_files`, `diff_stat`, unauthorized commits (`head_changed`), `allowed_files` violations, accidental `[REDACTED` strings, and read-only `quality_warnings` (advisory only—never auto-deletes `DONE` or loops).
-5. **No prebuilt binaries committed + static guardrail CI.** Pure Python 3.9+ stdlib plus one C# file compiled locally with built-in `.NET Framework 4.x` `csc.exe`, verified by `windows-latest` CI and static invariant tests forbidding focus-stealing APIs and credential path access.
+**Requirements**: Windows 10/11 (x64) · Signed-in [Gemini Desktop for Windows](https://gemini.google/desktop) · Python 3.9+ (stdlib only, zero `pip` deps) · Built-in `.NET Framework 4.x` `csc.exe` · (Optional) [GemBridge](https://github.com/mingzi206-gh/GemBridge)
 
-## Requirements
-
-| Requirement | Details |
-| :--- | :--- |
-| **OS** | Windows 10 / 11 (x64) |
-| **Gemini Desktop** | Signed-in [Gemini Desktop for Windows](https://gemini.google/desktop) with Task mode enabled |
-| **Python** | Python 3.9+ (stdlib only, zero `pip` deps) |
-| **Compiler** | Built-in `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe` |
-| **Local repo bridge (optional)** | [GemBridge](https://github.com/mingzi206-gh/GemBridge) if you want Gemini Desktop to edit local files directly (not needed for read-only `mode="ui"` reviews) |
-
-## Quick Start (4 Steps)
-
-### Step 1: Clone, build, and test
+### 1. Clone, build, and test
 
 ```powershell
 git clone https://github.com/PAImouxing/geminidock-win.git "$env:USERPROFILE\.local\share\geminidock-win"
@@ -104,75 +122,76 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 python .\test_geminidock_win.py
 ```
 
-### Step 2: Register MCP in your host agent
+### 2. Register MCP in your host agent
+
+Automatically resolves your absolute `python.exe`, writes a `.bak` backup, and with `-InstallSkill` installs the host skill under `~/.agents/skills/` (kept out of `~/.gemini/config/skills/` to prevent self-dispatch recursion):
 
 ```powershell
-# Supports: antigravity / cursor / claude / codex / all / print (creates .bak backup; add -InstallSkill for ~/.agents/skills/)
+# Supports: antigravity / cursor / claude / codex / all / print
 powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent antigravity -InstallSkill
 powershell -ExecutionPolicy Bypass -File .\setup-agent.ps1 -Agent codex -InstallSkill
 ```
 
-Fully restart your host client so `geminidock-win` loads. `-InstallSkill` intentionally installs outside `~/.gemini/config/skills/` so Gemini Desktop never reads a self-dispatch skill.
+Fully restart your host client so `geminidock-win` loads.
 
-### Step 3: Park Gemini on Virtual Desktop 2 and dry-run
+### 3. Park Gemini on Virtual Desktop 2 and dry-run
 
 1. Open `Gemini.exe` and keep it **expanded (do not minimize)**;
-2. Press `Win + Tab`, drag Gemini to Desktop 2, and return to Desktop 1;
-3. Run the zero-submit probe:
+2. Press `Win + Tab`, drag Gemini to Desktop 2, and switch back to Desktop 1;
+3. Run the zero-submit verification:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\doctor.ps1 -DryRunTest
 ```
 
-### Step 4 (optional): Pair GemBridge for direct local repo edits
+### 4. (Optional) Pair GemBridge for direct local repo edits
 
 If your Windows Gemini Desktop build does not yet support native local folder mounts, pair it with [GemBridge](https://github.com/mingzi206-gh/GemBridge) (pre-edit snapshots + `.env`/`.ssh` isolation):
-
-- Run in `--standard` mode (file edits + allowlisted test runners, no arbitrary shell).
-- For a permanent URL and auto-start on login, pair GemBridge with Tailscale Funnel (`https://<device>.ts.net/mcp`) and `gembridge service install`.
+- Run in `--standard` mode (file edits + allowlisted test runners, no arbitrary shell);
+- Pair with free Tailscale Funnel (`https://<device>.ts.net/mcp`) and `gembridge service install` for a permanent auto-starting endpoint;
 - Do **not** enable `geminidock-win` inside GemBridge's MCP Hub to avoid recursive self-control.
 
-See [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md) for the full walkthrough.
+Full walkthrough in [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md).
 
-## Daily Usage
+## MCP Tools
 
-### Via MCP (natural language in your host agent)
-
-- *"Use `geminidock` to have Gemini add unit tests for `src/parser.py` in `D:\repo\my-app`, restricted to `tests/test_parser.py`."*
-- *"Send the current `git diff` of `D:\repo\my-app` via `geminidock` in read-only UI mode for a second-opinion review."*
-- *"Check the status and post-run `audit` of that task."*
-
-### MCP Tools
-
-Stdio JSON-RPC 2.0 (newline-delimited and `Content-Length` framing, plus `notifications/cancelled`). Read-only tools declare `readOnlyHint: true`.
+Stdio JSON-RPC 2.0 (newline-delimited and `Content-Length` framing, plus `notifications/cancelled`). Read-only tools declare `readOnlyHint: true`:
 
 | Tool | Read-only | Purpose | Key arguments |
 | :--- | :---: | :--- | :--- |
-| `check` | Yes | Window, Virtual Desktop, Task mode, memory, cooldown, `helper_health`, and `available_skills` | none |
-| `dispatch` | No | Submit a job (async watcher, context packer, write whitelist, skill profiles, optional bounded extension) | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `extend_on_progress`, `no_wait`, `wait_seconds`, `dry_run` |
-| `status` | Yes | List tasks or long-poll a single `task_id` for state, result, and `audit` (incl. read-only `quality_warnings`) | `task_id`, `wait_seconds`, `max_chars`, `all` |
-| `approve` | No | Click an allowlisted button on a `needs_approval` card (`user_confirmed: true` required) | `task_id`, `button`, `user_confirmed`, `no_wait`, `wait_seconds` |
-| `followup` | No | Follow up or steer mid-run in the same thread (`interrupt: true` stops active run before sending) | `task_id`, `text`, `interrupt`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
-| `cancel` | No | Stop the background watcher and click Gemini's Stop button | `task_id` |
+| `check` | Yes | Inspect window, Virtual Desktop, Task mode, memory, cooldown, `helper_health`, and `available_skills` | none |
+| `dispatch` | No | Submit a job (async watcher, context packer, write whitelist, skill profiles, optional 2x progress extension) | `dir`, `brief_text`, `mode`, `allowed_files`, `skill_profiles`, `context_files`, `context_dirs`, `git_diff_cwd`, `git_diff_base`, `git_diff_staged`, `gembridge_hint`, `extend_on_progress`, `no_wait`, `wait_seconds`, `dry_run` |
+| `status` | Yes | List tasks or long-poll (0–25s) a `task_id` for progress, result, confirmation card, and `audit` | `task_id`, `wait_seconds`, `max_chars`, `all` |
+| `approve` | No | Click an allowlisted button on `needs_approval` (`approved_by="agent"` for low-risk; `"human"` hard-required for high-risk) | `task_id`, `button`, `user_confirmed`, `approved_by`, `reason`, `no_wait`, `wait_seconds` |
+| `followup` | No | Follow up or steer mid-run in the recorded thread (`interrupt: true` stops active run before sending) | `task_id`, `text`, `interrupt`, `no_wait`, `wait_seconds`, `force_current_chat`, `dry_run` |
+| `cancel` | No | Terminate background watcher and click Gemini's Stop button | `task_id` |
 | `list_chats` | Yes | List visible sidebar chat titles | none |
 | `read_chat` | Yes | Read the latest reply and confirmation card state | `title`, `max_chars` |
 
-Context packing (`context_files`, `context_dirs`, `git_diff_cwd`) skips `.git`, `node_modules`, binaries, and symlinks, blocks `.env*`, `.ssh`, `*.pem`/`*.key`, `id_rsa`, `cookies`, and `credentials.json`, and rejects leading-dash `git_diff_base` flag injection.
+> Context packing (`context_files`, `context_dirs`, `git_diff_cwd`) skips `.git`, `node_modules`, binaries, and symlinks, hard-blocks `.env*`, `.ssh`, `*.pem`/`*.key`, `id_rsa`, `cookies`, and `credentials.json`, and rejects leading-dash `git_diff_base` flag injection.
 
-### CLI Quick Reference
+---
+
+<details>
+<summary><b>CLI Quick Reference</b></summary>
 
 ```powershell
 python .\geminidock_win.py check
 python .\geminidock_win.py list-chats
+python .\geminidock_win.py read-chat
 python .\geminidock_win.py dispatch --dir D:\repo\app --brief "Add unit tests" --allowed-file tests/*.py --no-wait
 python .\geminidock_win.py dispatch --dir D:\repo\app --brief "Review diff" --mode ui --git-diff-cwd D:\repo\app --git-diff-base HEAD --no-wait
 python .\geminidock_win.py status --task-id <id> --wait-seconds 20
-python .\geminidock_win.py approve --task-id <id> --button "Allow once" --user-confirmed --no-wait
+python .\geminidock_win.py approve --task-id <id> --button "Allow once" --user-confirmed --approved-by human --no-wait
+python .\geminidock_win.py followup --task-id <id> --text "Switch to vitest" --interrupt --no-wait
 python .\geminidock_win.py cancel --task-id <id>
 python .\geminidock_win.py reset-cooldown
 ```
 
-## Files on Disk
+</details>
+
+<details>
+<summary><b>Files on Disk</b></summary>
 
 ```text
 <target-repo>/
@@ -183,46 +202,52 @@ python .\geminidock_win.py reset-cooldown
         └── result.md        final summary written by Gemini ending with DONE
 
 %LOCALAPPDATA%\geminidock-win\state\
-├── tasks.json               task ledger, chat titles, and post-run diff audits
+├── tasks.json               task ledger, chat titles, approval trail, and post-run diff audits
 ├── safety.json              4s send pacing, cooldown state, active window task ID
 ├── helper_metrics.json      rolling 50-sample helper latency/timeout metrics (read-only warning)
 └── logs\                    background watcher logs (kept out of your repo)
 ```
 
-Drop private project rules into `gemini-skills/*.md` (gitignored); `check` lists `available_skills` and `dispatch` mounts them via `skill_profiles`.
+Drop private project rules into `gemini-skills/*.md` (gitignored); `check` lists `available_skills` and `dispatch` mounts them via `skill_profiles` at zero host token cost.
 
-## FAQ
+</details>
 
-1. **Why can't I minimize `Gemini.exe`?** Chromium pauses rendering when iconic and breaks UIA. Keep it expanded on Virtual Desktop 2 (`Win + Tab`).
-2. **Which model does it use?** Whatever model is currently selected in the Gemini Desktop window.
-3. **Can I run multiple tasks concurrently?** Cross-project file tasks and read-only `mode="ui"` reviews can run concurrently via `no_wait: true`. Same-directory file writes are blocked by default to avoid conflicting edits—use separate `git worktree` checkouts if you want parallel writes in one repo.
-4. **What happens if Gemini asks for permission mid-task?** The watcher pauses cleanly with exit code `19` (`needs_approval`) and returns the card text + available buttons. Nothing is clicked until a human approves and `approve(user_confirmed=True)` is called.
-5. **What if Gemini gets sluggish after hours of use?** `check` reports `gemini_memory_mb` and raises `memory_warning: true` above 2048 MB. Restart `Gemini.exe` when idle.
+<details>
+<summary><b>FAQ</b></summary>
 
-## Troubleshooting
+1. **Why can't I minimize `Gemini.exe`?** Chromium pauses rendering when minimized and breaks UIA. Park it expanded on Virtual Desktop 2 (`Win + Tab`).
+2. **What if Gemini reloads blank or resets to Chat mode after idle?** `v2.3.0+` waits up to 20s with zero-focus `WM_NULL` hydration pokes and automatically toggles Chat → Task mode in the background.
+3. **Can I run multiple tasks concurrently?** Cross-project file tasks and read-only `mode="ui"` reviews run concurrently via `no_wait: true`. Same-directory file writes are mutually excluded by default—use separate `git worktree` checkouts for parallel writes in one repo.
+4. **What happens if a permission card pops up?** The watcher pauses with exit code `19` (`needs_approval`) and classifies risk: low-risk cards can be decided by the host agent (`approved_by="agent"`), while high-risk actions require `approved_by="human"`.
+5. **What if Gemini gets sluggish after long sessions?** `check` reports `gemini_memory_mb` (warns above 2048 MB) and `helper_health.poll_median_ms`; restart `Gemini.exe` when idle.
 
-| Symptom / Exit code | Likely cause | Fix |
+</details>
+
+<details>
+<summary><b>Troubleshooting & Exit Codes</b></summary>
+
+| Exit code | Likely cause | Fix |
 | :--- | :--- | :--- |
-| **Exit `11`** | `Gemini.exe` not running or minimized | Restore window (keep expanded on Virtual Desktop 2) |
-| **Exit `12`** | Window not on a Task-capable input page | Return to Gemini main/new task view and re-run `doctor.ps1` |
-| **Exit `14`** | Editor missing, submit failed, or `followup` chat title not found | Run `python geminidock_win.py dump`; pass `force_current_chat: true` to override thread check |
-| **Exit `16`** | Generation stopped before `DONE` appeared in `result.md` | Inspect `result.md` / `ui_tail` and send a `followup` |
-| **Exit `18`** | Window busy or another file-mode task already owns the same dir | Check `status`, wait for completion, use a `git worktree`, or switch to read-only `mode="ui"` |
-| **Exit `19`** | Waiting on confirmation card (`needs_approval`) | Review `approval.excerpt`, confirm with user, then call `approve(user_confirmed=True)` |
-| **Exit `20`** | Captcha, auth wall, or rate-limit cooldown (`blocked_safety`) | Resolve manually in Gemini Desktop, then run `python geminidock_win.py reset-cooldown` |
-| **Exit `124`** | Exceeded `--timeout` | Use `no_wait: true` and poll with `status(task_id, wait_seconds=20)` |
+| **`11`** | `Gemini.exe` not running or minimized | Keep window expanded on Virtual Desktop 2 |
+| **`12`** | Window not on a Task-capable input view | Return to Gemini main/new task view and re-run `doctor.ps1` |
+| **`14`** | Editor missing, submit failed, or `followup` chat title not found | Run `python geminidock_win.py dump`; pass `force_current_chat: true` to override thread check |
+| **`16`** | Generation stopped before `DONE` appeared in `result.md` | Inspect `result.md` / `ui_tail` and send a `followup` |
+| **`18`** | Window busy or another file-mode task owns the same dir | Check `status`, wait, use a `git worktree`, or switch to `mode="ui"` |
+| **`19`** | Waiting on confirmation card (`needs_approval`) | Low-risk: host decides with `approved_by="agent"`; high-risk: ask user then `approved_by="human"` |
+| **`20`** | Captcha, auth wall, or rate-limit cooldown (`blocked_safety`) | Resolve manually in Gemini Desktop, then run `python geminidock_win.py reset-cooldown` |
+| **`124`** | Timed out (Stop safely attempted when owning window) | Use `no_wait: true` + `status(wait_seconds=20)`, or enable `extend_on_progress: true` |
+
+</details>
+
+---
 
 ## Security & Privacy
 
-- **Local-only**: No telemetry, no credential extraction; error logs and replies redact common cookie/token patterns.
-- **Explicit human confirmation**: `approve` enforces `user_confirmed: true` at both MCP and CLI layers, and the C# helper only clicks allowlisted confirmation button names.
+- **Local-only, zero telemetry, zero credential access**: Replies and logs automatically redact common cookie/token patterns; unit tests and CI enforce static source invariants forbidding focus-stealing APIs and credential paths.
+- **Risk-tiered approval guardrail**: The C# helper only clicks allowlisted button names; both MCP and CLI require `user_confirmed: true` and hard-block `approved_by="agent"` on high-risk confirmation cards.
 - **Built-in repo guardrails**: Default prompts forbid `git commit`, `git push`, `rm -rf`, and `[REDACTED]` placeholders, backed by the post-run git diff audit.
 
-## Credits
+## Credits & License
 
-- [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock): original macOS concept and `.gemini-task` handoff layout.
-- [mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge): local repo Remote MCP gateway, pre-edit snapshots, and atomic patching.
-
-## License
-
-[MIT](LICENSE)
+- Credits to [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock) (original macOS concept and `.gemini-task` layout) and [mingzi206-gh/GemBridge](https://github.com/mingzi206-gh/GemBridge) (local Remote MCP gateway & snapshot design).
+- Licensed under the [MIT License](LICENSE).
