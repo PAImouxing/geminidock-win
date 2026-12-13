@@ -34,6 +34,7 @@ using UIAutomationClient;
 class GeminiUiaHelper
 {
     private const int DWMWA_CLOAKED = 14;
+    private const uint WM_NULL = 0x0000;
     private const int ERR_ARGS = 2;
     private const int ERR_NO_WINDOW = 11;
     private const int ERR_TASK_MODE = 12;
@@ -49,6 +50,9 @@ class GeminiUiaHelper
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
@@ -383,6 +387,99 @@ class GeminiUiaHelper
         return IsBlankPlaceholder(ReadEditorValue(ed));
     }
 
+    private static bool WaitForPageReadyInternal(IUIAutomation2 uia, IUIAutomationElement root, IntPtr hwnd, int maxWaitMs, out bool waitedForReload)
+    {
+        waitedForReload = false;
+        // Fast path (0ms overhead): page is already hydrated when any core control is present.
+        if (FindEditor(uia, root) != null || FindButtonByNames(uia, root, TaskBtnNames, false) != null || FindHyperlinkOrButtonByNames(uia, root, NewChatNames) != null)
+            return true;
+
+        // Cold reload / blank screen after long background idle in Virtual Desktop 2:
+        // gently poke window message pump with zero-focus WM_NULL and wait for Electron DOM hydration.
+        waitedForReload = true;
+        var sw = Stopwatch.StartNew();
+        long lastPokeMs = -3000;
+        while (sw.ElapsedMilliseconds < maxWaitMs)
+        {
+            if (sw.ElapsedMilliseconds - lastPokeMs >= 2000)
+            {
+                try { PostMessage(hwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero); } catch { }
+                lastPokeMs = sw.ElapsedMilliseconds;
+            }
+            Thread.Sleep(250);
+            if (FindEditor(uia, root) != null || FindButtonByNames(uia, root, TaskBtnNames, false) != null || FindHyperlinkOrButtonByNames(uia, root, NewChatNames) != null)
+            {
+                // Brief settle window so freshly mounted Electron SPA controls finish binding handlers.
+                Thread.Sleep(350);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool NavigateToCleanNewChatInternal(IUIAutomation2 uia, IUIAutomationElement root, int maxWaitMs)
+    {
+        var newChatEl = FindHyperlinkOrButtonByNames(uia, root, NewChatNames);
+        if (newChatEl == null) return false;
+        try
+        {
+            var invNew = (IUIAutomationInvokePattern)newChatEl.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+            invNew.Invoke();
+        }
+        catch
+        {
+            return false;
+        }
+
+        // Wait for SPA navigation to settle on a genuinely blank landing page WITH the Task toggle visible
+        // (avoids breaking early on the stale pre-navigation editor of the previous conversation).
+        Thread.Sleep(250);
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < maxWaitMs)
+        {
+            var edNow = FindEditor(uia, root);
+            if (edNow != null && IsBlankPlaceholder(ReadEditorValue(edNow)) && FindButtonByNames(uia, root, TaskBtnNames, false) != null)
+                return true;
+            Thread.Sleep(80);
+        }
+        return FindButtonByNames(uia, root, TaskBtnNames, false) != null;
+    }
+
+    private static bool TryActivateTaskButton(IUIAutomationElement taskBtn, out string err)
+    {
+        err = "";
+        try
+        {
+            var tpObj = taskBtn.GetCurrentPattern(UIA_PatternIds.UIA_TogglePatternId);
+            if (tpObj != null)
+            {
+                ((IUIAutomationTogglePattern)tpObj).Toggle();
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            err = "toggle_failed:" + ex.Message;
+        }
+
+        try
+        {
+            var invObj = taskBtn.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
+            if (invObj != null)
+            {
+                ((IUIAutomationInvokePattern)invObj).Invoke();
+                return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            err = string.IsNullOrEmpty(err) ? ("invoke_failed:" + ex.Message) : (err + ";invoke_failed:" + ex.Message);
+        }
+
+        if (string.IsNullOrEmpty(err)) err = "no_toggle_or_invoke_pattern";
+        return false;
+    }
+
     private static bool EnsureTaskModeInternal(IUIAutomation2 uia, IUIAutomationElement root, out string detail)
     {
         var taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
@@ -395,8 +492,33 @@ class GeminiUiaHelper
                 detail = "already_in_task_thread";
                 return true;
             }
-            detail = "task_button_not_found";
-            return false;
+
+            // Wait briefly in case the landing page just hydrated and the Chat/Task toggle is still mounting.
+            var swWait = Stopwatch.StartNew();
+            while (swWait.ElapsedMilliseconds < 4000)
+            {
+                Thread.Sleep(100);
+                taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+                if (taskBtn != null) break;
+                var edNow = FindEditor(uia, root);
+                if (IsTaskPlaceholder(ReadEditorValue(edNow)))
+                {
+                    detail = "already_in_task_thread";
+                    return true;
+                }
+            }
+
+            // Fallback: if we landed on an existing non-task chat page where Task toggle is absent, open New chat once.
+            if (taskBtn == null && NavigateToCleanNewChatInternal(uia, root, 10000))
+            {
+                taskBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+            }
+
+            if (taskBtn == null)
+            {
+                detail = "task_button_not_found";
+                return false;
+            }
         }
 
         string st = GetToggleState(taskBtn);
@@ -406,32 +528,53 @@ class GeminiUiaHelper
             return true;
         }
 
-        try
+        // Up to 2 bounded click attempts (guards against freshly-hydrated Electron controls dropping the first toggle).
+        string lastErr = "toggle_verify_timeout";
+        for (int round = 0; round < 2; round++)
         {
-            var tp = (IUIAutomationTogglePattern)taskBtn.GetCurrentPattern(UIA_PatternIds.UIA_TogglePatternId);
-            tp.Toggle();
-        }
-        catch (Exception ex)
-        {
-            detail = "toggle_failed:" + ex.Message;
-            return false;
-        }
-
-        for (int attempt = 0; attempt < 30; attempt++)
-        {
-            Thread.Sleep(50);
-            var refreshedBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
-            string nowSt = GetToggleState(refreshedBtn);
-            var ed = FindEditor(uia, root);
-            string val = ReadEditorValue(ed);
-            if (nowSt == "on" && (IsTaskPlaceholder(val) || val.Length == 0 || attempt >= 6))
+            var btnCur = round == 0 ? taskBtn : FindButtonByNames(uia, root, TaskBtnNames, false);
+            if (btnCur == null)
             {
-                detail = "switched_to_on";
+                var edNow = FindEditor(uia, root);
+                if (IsTaskPlaceholder(ReadEditorValue(edNow)))
+                {
+                    detail = "switched_to_on";
+                    return true;
+                }
+                lastErr = "task_button_disappeared";
+                break;
+            }
+
+            if (GetToggleState(btnCur) == "on")
+            {
+                detail = round == 0 ? "already_on" : "switched_to_on_retry";
                 return true;
+            }
+
+            string clickErr;
+            if (!TryActivateTaskButton(btnCur, out clickErr))
+            {
+                lastErr = clickErr;
+                Thread.Sleep(150);
+                continue;
+            }
+
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                Thread.Sleep(100);
+                var refreshedBtn = FindButtonByNames(uia, root, TaskBtnNames, false);
+                string nowSt = GetToggleState(refreshedBtn);
+                var ed = FindEditor(uia, root);
+                string val = ReadEditorValue(ed);
+                if (nowSt == "on" && (IsTaskPlaceholder(val) || val.Length == 0 || attempt >= 5))
+                {
+                    detail = round == 0 ? "switched_to_on" : "switched_to_on_retry";
+                    return true;
+                }
             }
         }
 
-        detail = "toggle_verify_timeout";
+        detail = lastErr;
         return false;
     }
 
@@ -526,23 +669,18 @@ class GeminiUiaHelper
 
         IntPtr fgBefore = GetForegroundWindow();
 
+        bool waitedReload;
+        if (!WaitForPageReadyInternal(uia, root, hwnd, 20000, out waitedReload))
+        {
+            fgUnchanged = (GetForegroundWindow() == fgBefore);
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloakedAfter, 4);
+            errMsg = "Gemini page stayed blank/unresponsive for 20s (page_blank_timeout).";
+            return ERR_INPUT_SUBMIT;
+        }
+
         if (newChat && !IsCleanBlankLandingPage(uia, root))
         {
-            var newChatEl = FindHyperlinkOrButtonByNames(uia, root, NewChatNames);
-            if (newChatEl != null)
-            {
-                var invNew = (IUIAutomationInvokePattern)newChatEl.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
-                invNew.Invoke();
-                // Wait for SPA navigation to settle on a genuinely blank editor (avoid stale pre-navigation state).
-                Thread.Sleep(250);
-                for (int i = 0; i < 40; i++)
-                {
-                    var edNow = FindEditor(uia, root);
-                    if (edNow != null && IsBlankPlaceholder(ReadEditorValue(edNow)) && FindButtonByNames(uia, root, TaskBtnNames, false) != null)
-                        break;
-                    Thread.Sleep(60);
-                }
-            }
+            NavigateToCleanNewChatInternal(uia, root, 12000);
         }
 
         if (requireTaskMode)
@@ -728,6 +866,12 @@ class GeminiUiaHelper
         IntPtr fgBefore = GetForegroundWindow();
         var uia = CreateUiaNoFocus();
         var root = GetRoot(uia, hwnd);
+        bool waitedReload;
+        if (!WaitForPageReadyInternal(uia, root, hwnd, 20000, out waitedReload))
+        {
+            WriteJsonError(ERR_TASK_MODE, "Gemini page stayed blank/unresponsive for 20s (page_blank_timeout).");
+            return ERR_TASK_MODE;
+        }
         string detail;
         bool ok = EnsureTaskModeInternal(uia, root, out detail);
         IntPtr fgAfter = GetForegroundWindow();
@@ -738,7 +882,7 @@ class GeminiUiaHelper
             return ERR_TASK_MODE;
         }
 
-        Console.WriteLine("{\"ok\":true,\"detail\":" + JsonStr(detail) + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
+        Console.WriteLine("{\"ok\":true,\"detail\":" + JsonStr(detail) + ",\"waited_for_reload\":" + (waitedReload ? "true" : "false") + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
         return 0;
     }
 
@@ -754,19 +898,20 @@ class GeminiUiaHelper
         IntPtr fgBefore = GetForegroundWindow();
         var uia = CreateUiaNoFocus();
         var root = GetRoot(uia, hwnd);
-        var newChat = FindHyperlinkOrButtonByNames(uia, root, NewChatNames);
-        if (newChat == null)
+        bool waitedReload;
+        if (!WaitForPageReadyInternal(uia, root, hwnd, 20000, out waitedReload))
         {
-            WriteJsonError(ERR_TASK_MODE, "New chat button not found in sidebar.");
+            WriteJsonError(ERR_TASK_MODE, "Gemini page stayed blank/unresponsive for 20s (page_blank_timeout).");
             return ERR_TASK_MODE;
         }
 
-        var inv = (IUIAutomationInvokePattern)newChat.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId);
-        inv.Invoke();
-        for (int i = 0; i < 30; i++)
+        if (!IsCleanBlankLandingPage(uia, root))
         {
-            Thread.Sleep(50);
-            if (FindEditor(uia, root) != null) break;
+            if (!NavigateToCleanNewChatInternal(uia, root, 12000))
+            {
+                WriteJsonError(ERR_TASK_MODE, "New chat navigation timed out or button not found in sidebar.");
+                return ERR_TASK_MODE;
+            }
         }
 
         string taskDetail = "skipped";
@@ -780,7 +925,7 @@ class GeminiUiaHelper
         }
 
         IntPtr fgAfter = GetForegroundWindow();
-        Console.WriteLine("{\"ok\":true,\"task_mode\":" + JsonStr(taskDetail) + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
+        Console.WriteLine("{\"ok\":true,\"task_mode\":" + JsonStr(taskDetail) + ",\"waited_for_reload\":" + (waitedReload ? "true" : "false") + ",\"foreground_unchanged\":" + (fgBefore == fgAfter ? "true" : "false") + "}");
         return 0;
     }
 

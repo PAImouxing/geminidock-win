@@ -1064,6 +1064,8 @@ class TestGeminiDockWin(unittest.TestCase):
         cs_code = re.sub(r"/\*.*?\*/", "", cs_text, flags=re.S)
         cs_code = re.sub(r"//[^\n]*", "", cs_code)
         self.assertIn("AutoSetFocus = 0", cs_code)
+        self.assertIn("WaitForPageReadyInternal", cs_code)
+        self.assertIn("NavigateToCleanNewChatInternal", cs_code)
         forbidden_cs_tokens = [
             "SetForegroundWindow",
             "ShowWindow(",
