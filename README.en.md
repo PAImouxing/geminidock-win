@@ -243,9 +243,10 @@ Drop private project rules into `gemini-skills/*.md` (gitignored); `check` lists
 
 ## Security & Privacy
 
+- **Intended use & compliance notice**: Intended strictly as a **single-user, local, low-frequency accessibility/workflow assistant** with single-window locking, randomized human-like send jitter (default 4–9s), daily dispatch soft-limit hints, and captcha/rate-limit cooldowns. **Account pooling, credential harvesting, proxy reselling, or bypassing platform Terms of Service (ToS) is strictly out of scope**; for high-frequency or proprietary programmatic automation, use official **Gemini API / Vertex AI** endpoints.
 - **Local-only, zero telemetry, zero credential access**: Replies and logs automatically redact common cookie/token patterns; unit tests and CI enforce static source invariants forbidding focus-stealing APIs and credential paths.
 - **Risk-tiered approval guardrail**: The C# helper only clicks allowlisted button names; both MCP and CLI require `user_confirmed: true` and hard-block `approved_by="agent"` on high-risk confirmation cards.
-- **Built-in repo guardrails**: Default prompts forbid `git commit`, `git push`, `rm -rf`, and `[REDACTED]` placeholders, backed by the post-run git diff audit.
+- **Built-in repo guardrails & trajectory audit**: Default prompts forbid `git commit`, `git push`, `rm -rf`, and `[REDACTED]` placeholders, backed by post-run git diff auditing and optional local GemBridge trajectory sensitive-path scanning.
 
 ## Credits & License
 

@@ -2410,6 +2410,109 @@ else:
             # task-0 (running) must be preserved, plus newest 2 completed (task-4, task-5).
             self.assertEqual(remaining, ["task-0", "task-4", "task-5"])
 
+    def test_send_pacing_jitter_and_daily_dispatch_soft_limit_hint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            old_min = os.environ.get("GEMINIDOCK_MIN_SEND_INTERVAL_SEC")
+            old_jit = os.environ.get("GEMINIDOCK_SEND_JITTER_MAX_SEC")
+            old_lim = os.environ.get("GEMINIDOCK_DAILY_DISPATCH_SOFT_LIMIT")
+            try:
+                os.environ["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0.05"
+                os.environ["GEMINIDOCK_SEND_JITTER_MAX_SEC"] = "0.05"
+                os.environ["GEMINIDOCK_DAILY_DISPATCH_SOFT_LIMIT"] = "2"
+
+                err1, w1 = gd.enforce_send_pacing_and_cooldown(state_dir)
+                self.assertIsNone(err1)
+                self.assertEqual(w1, 0.0)
+                err2, w2 = gd.enforce_send_pacing_and_cooldown(state_dir)
+                self.assertIsNone(err2)
+                self.assertGreaterEqual(w2, 0.0)
+
+                summary = gd.get_safety_summary(state_dir)
+                self.assertEqual(summary["daily_dispatch_count"], 2)
+                self.assertEqual(summary["daily_dispatch_soft_limit"], 2)
+
+                helper = root / "mock_helper.py"
+                helper.write_text(
+                    "import json; print(json.dumps({'ok': True, 'minimized': False, 'editor_found': True, 'is_task_mode': True, 'gemini_memory_mb': 300.0}))",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env["GEMINIDOCK_HELPER_BIN"] = str(helper)
+                p = subprocess.run(
+                    [sys.executable, str(ROOT / "geminidock_win.py"), "--state-dir", str(state_dir), "check"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    timeout=15,
+                )
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                out = json.loads(p.stdout)
+                self.assertTrue(any("Daily dispatch count (2) reached soft limit (2)" in h for h in out.get("health_hints", [])))
+            finally:
+                for k, v in (
+                    ("GEMINIDOCK_MIN_SEND_INTERVAL_SEC", old_min),
+                    ("GEMINIDOCK_SEND_JITTER_MAX_SEC", old_jit),
+                    ("GEMINIDOCK_DAILY_DISPATCH_SOFT_LIMIT", old_lim),
+                ):
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_collect_bridge_trajectory_audit_flags_sensitive_path_touches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "task_gateway_audit.jsonl"
+            t0 = time.time()
+            iso_old = gd.datetime.fromtimestamp(t0 - 120, tz=gd.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            iso_ok = gd.datetime.fromtimestamp(t0 + 1, tz=gd.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            iso_bad = gd.datetime.fromtimestamp(t0 + 2, tz=gd.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            lines = [
+                json.dumps({"ts": iso_old, "method": "POST", "path": "/mcp", "status": 200, "detail": {"method": "tools/call", "path": ".env"}}),
+                json.dumps({"ts": iso_ok, "method": "POST", "path": "/mcp", "status": 200, "detail": {"method": "tools/call", "path": "src/app.ts"}}),
+            ]
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            clean = gd.collect_bridge_trajectory_audit(since_ts=t0, until_ts=t0 + 5, audit_log_path=log_path)
+            self.assertTrue(clean["available"])
+            self.assertEqual(clean["event_count"], 1)
+            self.assertEqual(clean["sensitive_path_hits"], [])
+
+            lines.append(
+                json.dumps({"ts": iso_bad, "method": "POST", "path": "/mcp", "status": 403, "detail": {"method": "tools/call", "target": "/home/u/.ssh/id_rsa"}})
+            )
+            log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            flagged = gd.collect_bridge_trajectory_audit(since_ts=t0, until_ts=t0 + 5, audit_log_path=log_path)
+            self.assertEqual(flagged["event_count"], 2)
+            self.assertEqual(flagged["error_count"], 1)
+            self.assertTrue(any("id_rsa" in h for h in flagged["sensitive_path_hits"]))
+
+            old_log_env = os.environ.get("GEMINIDOCK_BRIDGE_AUDIT_LOG")
+            os.environ["GEMINIDOCK_BRIDGE_AUDIT_LOG"] = str(log_path)
+            try:
+                post = gd.run_post_audit(root, baseline={"is_git_repo": False}, dispatched_at=t0)
+                self.assertFalse(post["passed"])
+                self.assertTrue(any("GemBridge audit trajectory" in w for w in post["warnings"]))
+            finally:
+                if old_log_env is None:
+                    os.environ.pop("GEMINIDOCK_BRIDGE_AUDIT_LOG", None)
+                else:
+                    os.environ["GEMINIDOCK_BRIDGE_AUDIT_LOG"] = old_log_env
+
+    def test_readme_contains_tos_and_low_frequency_compliance_notice(self) -> None:
+        zh = (ROOT / "README.md").read_text(encoding="utf-8")
+        en = (ROOT / "README.en.md").read_text(encoding="utf-8")
+        self.assertIn("ToS", zh)
+        self.assertIn("Gemini API", zh)
+        self.assertIn("Terms of Service", en)
+        self.assertIn("Gemini API", en)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

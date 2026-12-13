@@ -249,9 +249,10 @@ python .\geminidock_win.py reset-cooldown
 
 ## 安全与隐私边界
 
+- **定位与合规声明**：本项目仅定位为**单用户本机个人低频辅助 / 无障碍工作流工具**，内置单窗互斥、随机人类发送抖动（默认 4–9s）、单日派发软提醒与验证码冷却熔断。**明确禁止多号池化、凭证提取、商业代理转发或任何绕过平台服务条款（ToS）的滥用行为**；高频程序化或商业闭源自动化请使用官方 **Gemini API / Vertex AI**。
 - **纯本地、零遥测、零凭证提取**：不外传任何配置与凭证，结果回执与日志自动脱敏常见 Cookie/Token；单元测试与 CI 内置源码静态扫描，硬禁止抢焦 API 与凭证路径访问。
 - **分级确认卡硬护栏**：底层 C# 仅允许点击白名单按钮文本，Python/MCP 双层强制 `user_confirmed: true` 并对高危卡片硬拒 `approved_by="agent"`。
-- **代码仓库围栏**：默认任务书禁止 `git commit`、`git push`、`rm -rf` 与写入 `[REDACTED]`，交活自动机械核查 `git diff`。
+- **代码仓库围栏与轨迹审计**：默认任务书禁止 `git commit`、`git push`、`rm -rf` 与写入 `[REDACTED]`，交活自动机械核查 `git diff` 并可选关联本地 GemBridge 审计轨迹检查敏感路径访问。
 
 ## 致谢与许可
 

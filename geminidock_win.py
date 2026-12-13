@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -44,6 +46,9 @@ INLINE_CONTEXT_THRESHOLD_BYTES = 24 * 1024
 MAX_CONTEXT_BYTES = 2 * 1024 * 1024
 MAX_SINGLE_TEXT_FILE_BYTES = 512 * 1024
 DEFAULT_MIN_SEND_INTERVAL_SEC = 4.0
+DEFAULT_SEND_JITTER_MAX_SEC = 5.0
+DAILY_DISPATCH_SOFT_LIMIT = 12
+BRIDGE_AUDIT_TAIL_BYTES = 512 * 1024
 
 HELPER_METRICS_MAX_ENTRIES = 50
 SLOW_POLL_WINDOW = 5
@@ -844,6 +849,105 @@ def _read_prompt_brief_hint(result_path: Optional[Path]) -> str:
         return ""
 
 
+def _parse_iso_utc_ts(raw: str) -> Optional[float]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except ValueError:
+        return None
+
+
+def collect_bridge_trajectory_audit(
+    since_ts: float,
+    until_ts: Optional[float] = None,
+    audit_log_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read local GemBridge JSONL audit log within the task time window and flag sensitive path touches."""
+    if since_ts <= 0:
+        return {"available": False, "event_count": 0, "error_count": 0, "sensitive_path_hits": []}
+
+    raw_env = (os.environ.get("GEMINIDOCK_BRIDGE_AUDIT_LOG") or "").strip()
+    log_path = audit_log_path or (
+        Path(raw_env) if raw_env else (Path.home() / ".local-agent-gateway" / "logs" / "task_gateway_audit.jsonl")
+    )
+    if not log_path.exists() or not log_path.is_file():
+        return {"available": False, "event_count": 0, "error_count": 0, "sensitive_path_hits": []}
+
+    end_ts = float(until_ts) if until_ts and until_ts > 0 else time.time()
+    win_start = float(since_ts) - 2.0
+    win_end = end_ts + 2.0
+
+    try:
+        size = log_path.stat().st_size
+        with open(log_path, "rb") as fh:
+            if size > BRIDGE_AUDIT_TAIL_BYTES:
+                fh.seek(size - BRIDGE_AUDIT_TAIL_BYTES)
+                fh.readline()  # discard partial leading line
+            text = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {"available": False, "event_count": 0, "error_count": 0, "sensitive_path_hits": []}
+
+    event_count = 0
+    error_count = 0
+    methods: Dict[str, int] = {}
+    sensitive_hits: List[str] = []
+    seen_hits: set[str] = set()
+
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts_val = _parse_iso_utc_ts(str(obj.get("ts") or ""))
+        if ts_val is None or ts_val < win_start or ts_val > win_end:
+            continue
+        event_count += 1
+        status_code = int(obj.get("status") or 0)
+        if status_code >= 400:
+            error_count += 1
+        detail = obj.get("detail")
+        m_name = ""
+        if isinstance(detail, dict) and detail.get("method"):
+            m_name = str(detail.get("method"))
+        else:
+            m_name = f"{obj.get('method', '')} {obj.get('path', '')}".strip()
+        if m_name:
+            methods[m_name] = methods.get(m_name, 0) + 1
+
+        # Scan serialized detail values for sensitive file path references without leaking secrets.
+        if detail is not None:
+            detail_str = json.dumps(detail, ensure_ascii=False) if isinstance(detail, (dict, list)) else str(detail)
+            for token in re.findall(r"[^\s\"',;{}()\[\]]+", detail_str):
+                if is_sensitive_file_path(token):
+                    cleaned = redact_sensitive(token)[:120]
+                    if cleaned not in seen_hits:
+                        seen_hits.add(cleaned)
+                        sensitive_hits.append(cleaned)
+                        if len(sensitive_hits) >= 10:
+                            break
+
+    return {
+        "available": True,
+        "log_path": str(log_path),
+        "event_count": event_count,
+        "error_count": error_count,
+        "methods": methods,
+        "sensitive_path_hits": sensitive_hits,
+    }
+
+
 def run_post_audit(
     target_dir: Path,
     baseline: Optional[Dict[str, Any]],
@@ -851,8 +955,10 @@ def run_post_audit(
     result_path: Optional[Path] = None,
     brief_text: str = "",
     mode: str = "file",
+    dispatched_at: float = 0.0,
 ) -> Dict[str, Any]:
     effective_brief = brief_text or _read_prompt_brief_hint(result_path)
+    bridge_traj = collect_bridge_trajectory_audit(dispatched_at) if dispatched_at > 0 else {"available": False, "event_count": 0, "error_count": 0, "sensitive_path_hits": []}
     if not isinstance(baseline, dict) or not baseline.get("is_git_repo"):
         q_warnings = evaluate_result_quality(
             result_path=result_path,
@@ -862,7 +968,18 @@ def run_post_audit(
             newly_changed=[],
             is_git_repo=False,
         )
-        return {"is_git_repo": False, "passed": True, "warnings": [], "quality_warnings": q_warnings}
+        non_git_warnings: List[str] = []
+        if bridge_traj.get("sensitive_path_hits"):
+            non_git_warnings.append(
+                f"GemBridge audit trajectory touched sensitive path(s): {bridge_traj['sensitive_path_hits']}"
+            )
+        return {
+            "is_git_repo": False,
+            "passed": len(non_git_warnings) == 0,
+            "warnings": non_git_warnings,
+            "quality_warnings": q_warnings,
+            "bridge_trajectory": bridge_traj,
+        }
 
     repo_root = str(baseline.get("repo_root") or target_dir)
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -956,6 +1073,10 @@ def run_post_audit(
             warnings.append(f"Files modified outside allowed_files whitelist: {scope_violations}")
         if redacted_leaks:
             warnings.append(f"Literal [REDACTED placeholder introduced in diff: {redacted_leaks}")
+        if bridge_traj.get("sensitive_path_hits"):
+            warnings.append(
+                f"GemBridge audit trajectory touched sensitive path(s): {bridge_traj['sensitive_path_hits']}"
+            )
 
         q_warnings = evaluate_result_quality(
             result_path=result_path,
@@ -977,6 +1098,7 @@ def run_post_audit(
             "diff_stat": diff_stat,
             "scope_violations": scope_violations,
             "redacted_leak_files": redacted_leaks,
+            "bridge_trajectory": bridge_traj,
             "warnings": warnings,
             "quality_warnings": q_warnings,
             "passed": len(warnings) == 0,
@@ -1261,6 +1383,8 @@ def get_safety_summary(state_dir: Path) -> Dict[str, Any]:
     now = time.time()
     until = float(s.get("cooldown_until") or 0.0)
     rem = max(0, int(round(until - now))) if until > now else 0
+    today = time.strftime("%Y-%m-%d")
+    daily_count = int(s.get("daily_dispatch_count") or 0) if str(s.get("daily_date") or "") == today else 0
     return {
         "cooldown_active": rem > 0,
         "cooldown_remaining_sec": rem,
@@ -1268,6 +1392,8 @@ def get_safety_summary(state_dir: Path) -> Dict[str, Any]:
         "cooldown_reason": str(s.get("cooldown_reason") or "") if rem > 0 else "",
         "last_send_at": float(s.get("last_send_at") or 0.0),
         "active_window_task_id": str(s.get("active_window_task_id") or ""),
+        "daily_dispatch_count": daily_count,
+        "daily_dispatch_soft_limit": _get_daily_dispatch_soft_limit(),
     }
 
 
@@ -1352,8 +1478,31 @@ def _get_min_send_interval_sec() -> float:
     return DEFAULT_MIN_SEND_INTERVAL_SEC
 
 
+def _get_send_jitter_max_sec(min_gap: float) -> float:
+    raw = (os.environ.get("GEMINIDOCK_SEND_JITTER_MAX_SEC") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    # Keep short test intervals (<1s) deterministic while adding human-like 0..5s jitter in normal runs.
+    if min_gap < 1.0:
+        return 0.0
+    return min(DEFAULT_SEND_JITTER_MAX_SEC, min_gap * 1.25)
+
+
+def _get_daily_dispatch_soft_limit() -> int:
+    raw = (os.environ.get("GEMINIDOCK_DAILY_DISPATCH_SOFT_LIMIT") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return DAILY_DISPATCH_SOFT_LIMIT
+
+
 def enforce_send_pacing_and_cooldown(state_dir: Path) -> Tuple[Optional[Dict[str, Any]], float]:
-    """Check active safety cooldown and enforce minimum human-like interval between real sends."""
+    """Check active safety cooldown and enforce minimum human-like interval (with jitter) between real sends."""
     summary = get_safety_summary(state_dir)
     if summary["cooldown_active"]:
         return {
@@ -1366,14 +1515,26 @@ def enforce_send_pacing_and_cooldown(state_dir: Path) -> Tuple[Optional[Dict[str
         }, 0.0
 
     min_gap = _get_min_send_interval_sec()
+    jitter_max = _get_send_jitter_max_sec(min_gap)
+    target_gap = min_gap + (random.uniform(0.0, jitter_max) if jitter_max > 0 else 0.0)
     waited = 0.0
-    if min_gap > 0 and summary["last_send_at"] > 0:
+    if target_gap > 0 and summary["last_send_at"] > 0:
         elapsed = time.time() - summary["last_send_at"]
-        if elapsed < min_gap:
-            waited = min_gap - elapsed
+        if elapsed < target_gap:
+            waited = target_gap - elapsed
             time.sleep(waited)
 
-    update_safety_state(state_dir, lambda d: d.__setitem__("last_send_at", time.time()))
+    today = time.strftime("%Y-%m-%d")
+
+    def _record_send(d: Dict[str, Any]) -> None:
+        d["last_send_at"] = time.time()
+        if str(d.get("daily_date") or "") == today:
+            d["daily_dispatch_count"] = int(d.get("daily_dispatch_count") or 0) + 1
+        else:
+            d["daily_date"] = today
+            d["daily_dispatch_count"] = 1
+
+    update_safety_state(state_dir, _record_send)
     return None, waited
 
 
@@ -1583,6 +1744,7 @@ def ensure_task_audit(state_dir: Path, task_id: str) -> Optional[Dict[str, Any]]
         rec.get("allowed_files") if isinstance(rec.get("allowed_files"), list) else None,
         result_path=rp,
         mode=str(rec.get("mode") or "file"),
+        dispatched_at=float(rec.get("dispatched_at") or 0.0),
     )
     update_task_record(state_dir, task_id, lambda r: (r.__setitem__("audit", audit) or True) if not isinstance(r.get("audit"), dict) else False)
     return audit
@@ -1649,7 +1811,15 @@ def _finalize_task_execution(
             target_dir = Path(str(record.get("dir") or result_path.parent))
             baseline = record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None
             allowed = record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None
-            audit = run_post_audit(target_dir, baseline, allowed, result_path=result_path, brief_text=brief_text, mode=mode)
+            audit = run_post_audit(
+                target_dir,
+                baseline,
+                allowed,
+                result_path=result_path,
+                brief_text=brief_text,
+                mode=mode,
+                dispatched_at=float(record.get("dispatched_at") or 0.0),
+            )
             now_ts = time.time()
             update_task_record(
                 state_dir,
@@ -1864,6 +2034,12 @@ def cmd_check(args: argparse.Namespace) -> int:
         if view_state == "existing_chat":
             hints.append(
                 "Gemini window is currently on an existing chat; dispatch will automatically open a new Task-mode chat."
+            )
+        daily_cnt = int(safety.get("daily_dispatch_count") or 0)
+        daily_lim = int(safety.get("daily_dispatch_soft_limit") or DAILY_DISPATCH_SOFT_LIMIT)
+        if daily_cnt >= daily_lim:
+            hints.append(
+                f"Daily dispatch count ({daily_cnt}) reached soft limit ({daily_lim}); prefer batching larger tasks or pacing to stay human-like."
             )
         data["health_hints"] = hints
     print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -2357,6 +2533,7 @@ def _wait_for_completion(
                 record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None,
                 result_path=result_path,
                 mode=mode,
+                dispatched_at=float(record.get("dispatched_at") or 0.0),
             )
             _commit("done", {"approval": None, "error": None, "audit": audit})
             content = redact_sensitive(result_path.read_text(encoding="utf-8", errors="replace"))
