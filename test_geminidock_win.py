@@ -1884,6 +1884,176 @@ else:
             )
             self.assertEqual(p_reject.returncode, 0, p_reject.stdout + p_reject.stderr)
 
+    def test_unified_async_handoff_preserves_safety_codes_and_extend_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            state_dir = td_path / "state"
+            target_dir = td_path / "repo"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            helper = td_path / "mock_handoff_helper.py"
+            helper.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''",
+                        "if cmd == 'dispatch':",
+                        "    print(json.dumps({'ok': True, 'dispatch_ms': 10, 'foreground_unchanged': True, 'cloaked_after': 2, 'chats_top_before': '', 'chats_top': 'HandoffChat'}))",
+                        "    sys.exit(0)",
+                        "if cmd == 'click-confirm':",
+                        "    print(json.dumps({'ok': True, 'clicked': '允许一次'}))",
+                        "    sys.exit(0)",
+                        "if cmd == 'poll-state':",
+                        "    print(json.dumps({'ok': True, 'busy': False, 'has_confirm_card': False, 'confirm_buttons': [], 'safety_state': 'rate_limited', 'safety_reason': 'Too many requests', 'reply': '', 'text_tail': 'Too many requests', 'chats_top': 'HandoffChat'}))",
+                        "    sys.exit(0)",
+                        "if cmd == 'select-chat':",
+                        "    print(json.dumps({'ok': True, 'selected': 'HandoffChat'}))",
+                        "    sys.exit(0)",
+                        "print(json.dumps({'ok': True}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GEMINIDOCK_HELPER_BIN"] = str(helper)
+            env["GEMINIDOCK_MIN_SEND_INTERVAL_SEC"] = "0"
+            env["GEMINIDOCK_MIN_TIMEOUT_SEC"] = "0.5"
+
+            # 1) dispatch --extend-on-progress persists extend_on_progress=True in task record
+            p_disp = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "dispatch",
+                    "--dir",
+                    str(target_dir),
+                    "--brief",
+                    "test extend persistence",
+                    "--mode",
+                    "file",
+                    "--no-wait",
+                    "--wait-seconds",
+                    "4",
+                    "--poll-interval",
+                    "0.05",
+                    "--extend-on-progress",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p_disp.returncode, 20, p_disp.stdout + p_disp.stderr)
+            d_disp = json.loads(p_disp.stdout)
+            self.assertFalse(d_disp["ok"])
+            self.assertEqual(d_disp["status"], "blocked_safety")
+            tid = d_disp["task_id"]
+            rec_disp = gd.load_tasks(state_dir)[tid]
+            self.assertTrue(rec_disp.get("extend_on_progress"))
+
+            # Reset cooldown so approve/followup can actually submit and re-trigger safety trip via watcher.
+            gd.update_safety_state(
+                state_dir,
+                lambda d: (d.__setitem__("cooldown_until", 0.0) or d.__setitem__("safety_state", "ok")),
+            )
+
+            # 2) approve --no-wait --wait-seconds must return exit 20 and ok=False on blocked_safety
+            gd.update_task_record(
+                state_dir,
+                tid,
+                lambda r: (
+                    r.__setitem__("status", "needs_approval")
+                    or r.__setitem__(
+                        "approval",
+                        {"buttons": ["允许一次", "拒绝"], "excerpt": "Allow tool?", "risk_level": "low", "agent_can_decide": True},
+                    )
+                    or True
+                ),
+            )
+            p_app = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "approve",
+                    "--task-id",
+                    tid,
+                    "--button",
+                    "允许一次",
+                    "--user-confirmed",
+                    "--approved-by",
+                    "agent",
+                    "--no-wait",
+                    "--wait-seconds",
+                    "4",
+                    "--poll-interval",
+                    "0.05",
+                    "--force-current-chat",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p_app.returncode, 20, p_app.stdout + p_app.stderr)
+            d_app = json.loads(p_app.stdout)
+            self.assertFalse(d_app["ok"])
+            self.assertEqual(d_app["code"], 20)
+            self.assertEqual(d_app["status"], "blocked_safety")
+            self.assertIn("safety", d_app)
+
+            # Reset cooldown again and test followup --no-wait --wait-seconds on blocked_safety
+            gd.update_safety_state(
+                state_dir,
+                lambda d: (d.__setitem__("cooldown_until", 0.0) or d.__setitem__("safety_state", "ok")),
+            )
+            p_fu = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "geminidock_win.py"),
+                    "--state-dir",
+                    str(state_dir),
+                    "followup",
+                    "--task-id",
+                    tid,
+                    "--text",
+                    "continue please",
+                    "--no-wait",
+                    "--wait-seconds",
+                    "4",
+                    "--poll-interval",
+                    "0.05",
+                    "--force-current-chat",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=20,
+            )
+            self.assertEqual(p_fu.returncode, 20, p_fu.stdout + p_fu.stderr)
+            d_fu = json.loads(p_fu.stdout)
+            self.assertFalse(d_fu["ok"])
+            self.assertEqual(d_fu["code"], 20)
+            self.assertEqual(d_fu["status"], "blocked_safety")
+            self.assertIn("safety", d_fu)
+            self.assertEqual(d_fu.get("chat_switch"), "skipped")
+
+            # Wait briefly for any watcher process handle to finish before temp dir cleanup.
+            for _ in range(30):
+                rec_end = gd.load_tasks(state_dir).get(tid, {})
+                wpid = int(rec_end.get("worker_pid") or 0)
+                if not wpid or not gd.is_pid_alive(wpid):
+                    break
+                time.sleep(0.05)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1537,6 +1537,136 @@ def _poll_task_view(
     return view
 
 
+def _finalize_task_execution(
+    state_dir: Path,
+    task_id: str,
+    record: Dict[str, Any],
+    result_path: Path,
+    args: argparse.Namespace,
+    helper_res: Dict[str, Any],
+    *,
+    worker_token: Optional[str] = None,
+    brief_text: str = "",
+    extra_fields: Optional[Dict[str, Any]] = None,
+) -> int:
+    """Unified async handoff / short-poll / sync wait tail shared by dispatch, approve, and followup."""
+    mode = str(record.get("mode") or "file")
+    extend_on_progress = bool(record.get("extend_on_progress", False))
+    extras = dict(extra_fields or {})
+
+    if args.no_wait:
+        if mode == "file" and result_is_done(result_path):
+            target_dir = Path(str(record.get("dir") or result_path.parent))
+            baseline = record.get("git_baseline") if isinstance(record.get("git_baseline"), dict) else None
+            allowed = record.get("allowed_files") if isinstance(record.get("allowed_files"), list) else None
+            audit = run_post_audit(target_dir, baseline, allowed, result_path=result_path, brief_text=brief_text, mode=mode)
+            now_ts = time.time()
+            update_task_record(
+                state_dir,
+                task_id,
+                lambda r: (
+                    r.__setitem__("status", "done")
+                    or r.__setitem__("finished_at", now_ts)
+                    or r.__setitem__("audit", audit)
+                    or True
+                ),
+            )
+            view = _poll_task_view(state_dir, task_id, wait_seconds=0.0)
+            payload: Dict[str, Any] = {
+                "ok": True,
+                "task_id": task_id,
+                "status": "done",
+                "result_path": str(result_path),
+                "audit": audit,
+                "result": (view or {}).get("result", ""),
+                "task": view,
+                "helper": helper_res,
+                **extras,
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        if not worker_token:
+            worker_token = uuid.uuid4().hex[:12]
+            update_task_record(state_dir, task_id, lambda r: (r.__setitem__("worker_token", worker_token) or True))
+
+        watcher_pid = _spawn_detached_watcher(
+            state_dir=state_dir,
+            task_id=task_id,
+            worker_token=worker_token,
+            timeout_min=args.timeout,
+            poll_sec=args.poll_interval,
+            max_nudge=args.max_nudge,
+            log_path=state_dir / "logs" / f"{task_id}.log",
+            extend_on_progress=extend_on_progress,
+        )
+        update_task_record(
+            state_dir,
+            task_id,
+            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
+        )
+
+        wait_sec = float(getattr(args, "wait_seconds", 0.0) or 0.0)
+        if wait_sec > 0:
+            view = _poll_task_view(state_dir, task_id, wait_seconds=wait_sec)
+            if view is not None:
+                st_now = str(view.get("status") or "")
+                out: Dict[str, Any] = {
+                    "ok": st_now not in ("failed", "stalled", "timeout", "needs_approval", "blocked_safety"),
+                    "task_id": task_id,
+                    "status": st_now,
+                    "result_path": str(result_path),
+                    "task": view,
+                    "helper": helper_res,
+                    **extras,
+                }
+                if st_now == "needs_approval":
+                    out["code"] = ERR_NEEDS_APPROVAL
+                    out["approval"] = view.get("approval")
+                elif st_now == "blocked_safety":
+                    out["code"] = ERR_SAFETY_BLOCK
+                    out["safety"] = view.get("safety")
+                elif st_now == "done" and "result" in view:
+                    out["result"] = view["result"]
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+                if st_now == "needs_approval":
+                    return ERR_NEEDS_APPROVAL
+                if st_now == "blocked_safety":
+                    return ERR_SAFETY_BLOCK
+                return 0
+
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "task_id": task_id,
+                    "status": "running",
+                    "worker_pid": watcher_pid,
+                    "result_path": str(result_path),
+                    "helper": helper_res,
+                    **extras,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    return _wait_for_completion(
+        state_dir=state_dir,
+        task_id=task_id,
+        record=record,
+        result_path=result_path,
+        mode=mode,
+        timeout_min=args.timeout,
+        poll_sec=args.poll_interval,
+        max_nudge=args.max_nudge,
+        emit_stdout=True,
+        worker_token=worker_token,
+        extend_on_progress=extend_on_progress,
+    )
+
+
 def _build_approval_payload(poll: Dict[str, Any]) -> Dict[str, Any]:
     raw_excerpt = str(poll.get("confirm_excerpt") or poll.get("text_tail") or poll.get("reply") or "")
     buttons = poll.get("confirm_buttons")
@@ -1802,6 +1932,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         "status": "dispatching",
         "created_at": time.time(),
         "dry_run": bool(args.dry_run),
+        "extend_on_progress": bool(getattr(args, "extend_on_progress", False)),
         "chat_title": "",
     }
 
@@ -1949,87 +2080,9 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     elif after_top:
         record["chat_title"] = after_top
         record["chat_title_pending"] = False
-    set_active_window_task(state_dir, task_id)
-
-    watcher_log = state_dir / "logs" / f"{task_id}.log"
-    extend_on_progress = bool(getattr(args, "extend_on_progress", False))
-    if args.no_wait:
-        if args.mode == "file" and result_is_done(result_path):
-            audit = run_post_audit(target_dir, git_baseline, allowed_files, result_path=result_path, brief_text=brief_text, mode=args.mode)
-            record["status"] = "done"
-            record["finished_at"] = time.time()
-            record["audit"] = audit
-            save_task_record(state_dir, task_id, record)
-            view = _poll_task_view(state_dir, task_id, wait_seconds=0.0)
-            print(json.dumps({"ok": True, "task_id": task_id, "status": "done", "result_path": str(result_path), "audit": audit, "result": (view or {}).get("result", ""), "helper": res}, ensure_ascii=False, indent=2))
-            return 0
-        worker_token = uuid.uuid4().hex[:12]
-        record["worker_token"] = worker_token
-        save_task_record(state_dir, task_id, record)
-        watcher_pid = _spawn_detached_watcher(
-            state_dir=state_dir,
-            task_id=task_id,
-            worker_token=worker_token,
-            timeout_min=args.timeout,
-            poll_sec=args.poll_interval,
-            max_nudge=args.max_nudge,
-            log_path=watcher_log,
-            extend_on_progress=extend_on_progress,
-        )
-        update_task_record(
-            state_dir,
-            task_id,
-            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
-        )
-        wait_sec = float(getattr(args, "wait_seconds", 0.0) or 0.0)
-        if wait_sec > 0:
-            view = _poll_task_view(state_dir, task_id, wait_seconds=wait_sec)
-            if view is not None:
-                st_now = str(view.get("status") or "")
-                out = {"ok": st_now not in ("failed", "stalled", "timeout", "needs_approval", "blocked_safety"), "task_id": task_id, "status": st_now, "result_path": str(result_path), "task": view, "helper": res}
-                if st_now == "needs_approval":
-                    out["code"] = ERR_NEEDS_APPROVAL
-                    out["approval"] = view.get("approval")
-                elif st_now == "blocked_safety":
-                    out["code"] = ERR_SAFETY_BLOCK
-                    out["safety"] = view.get("safety")
-                elif st_now == "done" and "result" in view:
-                    out["result"] = view["result"]
-                print(json.dumps(out, ensure_ascii=False, indent=2))
-                if st_now == "needs_approval":
-                    return ERR_NEEDS_APPROVAL
-                if st_now == "blocked_safety":
-                    return ERR_SAFETY_BLOCK
-                return 0
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "task_id": task_id,
-                    "status": "running",
-                    "worker_pid": watcher_pid,
-                    "result_path": str(result_path),
-                    "helper": res,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return 0
-
     save_task_record(state_dir, task_id, record)
-    return _wait_for_completion(
-        state_dir=state_dir,
-        task_id=task_id,
-        record=record,
-        result_path=result_path,
-        mode=args.mode,
-        timeout_min=args.timeout,
-        poll_sec=args.poll_interval,
-        max_nudge=args.max_nudge,
-        emit_stdout=True,
-        extend_on_progress=extend_on_progress,
-    )
+    set_active_window_task(state_dir, task_id)
+    return _finalize_task_execution(state_dir, task_id, record, result_path, args, res, brief_text=brief_text)
 
 
 def _cleanup_dry_run_dir(task_dir: Path) -> None:
@@ -2544,52 +2597,7 @@ def cmd_approve(args: argparse.Namespace) -> int:
 
     updated = update_task_record(state_dir, args.task_id, _resume_mut) or rec
     set_active_window_task(state_dir, args.task_id)
-
-    if args.no_wait:
-        if str(updated.get("mode", "file")) == "file" and result_is_done(result_path):
-            update_task_record(
-                state_dir,
-                args.task_id,
-                lambda r: (r.__setitem__("status", "done") or r.__setitem__("finished_at", time.time()) or True),
-            )
-            view = _poll_task_view(state_dir, args.task_id, wait_seconds=0.0)
-            print(json.dumps({"ok": True, "task_id": args.task_id, "status": "done", "task": view, "helper": res}, ensure_ascii=False, indent=2))
-            return 0
-        watcher_pid = _spawn_detached_watcher(
-            state_dir=state_dir,
-            task_id=args.task_id,
-            worker_token=worker_token,
-            timeout_min=args.timeout,
-            poll_sec=args.poll_interval,
-            max_nudge=args.max_nudge,
-            log_path=state_dir / "logs" / f"{args.task_id}.log",
-        )
-        update_task_record(
-            state_dir,
-            args.task_id,
-            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
-        )
-        wait_sec = float(args.wait_seconds or 0.0)
-        if wait_sec > 0:
-            view = _poll_task_view(state_dir, args.task_id, wait_seconds=wait_sec)
-            if view is not None:
-                print(json.dumps({"ok": view.get("status") != "failed", "task_id": args.task_id, "status": view.get("status"), "task": view, "helper": res}, ensure_ascii=False, indent=2))
-                return ERR_NEEDS_APPROVAL if view.get("status") == "needs_approval" else 0
-        print(json.dumps({"ok": True, "task_id": args.task_id, "status": "running", "worker_pid": watcher_pid, "helper": res}, ensure_ascii=False, indent=2))
-        return 0
-
-    return _wait_for_completion(
-        state_dir=state_dir,
-        task_id=args.task_id,
-        record=updated,
-        result_path=result_path,
-        mode=str(updated.get("mode", "file")),
-        timeout_min=args.timeout,
-        poll_sec=args.poll_interval,
-        max_nudge=args.max_nudge,
-        emit_stdout=True,
-        worker_token=worker_token,
-    )
+    return _finalize_task_execution(state_dir, args.task_id, updated, result_path, args, res, worker_token=worker_token)
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
@@ -2740,51 +2748,15 @@ def cmd_followup(args: argparse.Namespace) -> int:
 
     updated = update_task_record(state_dir, args.task_id, _fu_mut) or rec
     set_active_window_task(state_dir, args.task_id)
-
-    if args.no_wait:
-        if str(updated.get("mode", "file")) == "file" and result_is_done(result_path):
-            update_task_record(
-                state_dir,
-                args.task_id,
-                lambda r: (r.__setitem__("status", "done") or r.__setitem__("finished_at", time.time()) or True),
-            )
-            view = _poll_task_view(state_dir, args.task_id, wait_seconds=0.0)
-            print(json.dumps({"ok": True, "task_id": args.task_id, "status": "done", "chat_switch": chat_switch_detail, "task": view, "helper": res}, ensure_ascii=False, indent=2))
-            return 0
-        watcher_pid = _spawn_detached_watcher(
-            state_dir=state_dir,
-            task_id=args.task_id,
-            worker_token=worker_token,
-            timeout_min=args.timeout,
-            poll_sec=args.poll_interval,
-            max_nudge=args.max_nudge,
-            log_path=state_dir / "logs" / f"{args.task_id}.log",
-        )
-        update_task_record(
-            state_dir,
-            args.task_id,
-            lambda r: (r.__setitem__("worker_pid", watcher_pid) or True) if r.get("worker_token") == worker_token else False,
-        )
-        wait_sec = float(args.wait_seconds or 0.0)
-        if wait_sec > 0:
-            view = _poll_task_view(state_dir, args.task_id, wait_seconds=wait_sec)
-            if view is not None:
-                print(json.dumps({"ok": view.get("status") not in ("failed", "stalled", "timeout", "needs_approval"), "task_id": args.task_id, "status": view.get("status"), "chat_switch": chat_switch_detail, "task": view, "helper": res}, ensure_ascii=False, indent=2))
-                return ERR_NEEDS_APPROVAL if view.get("status") == "needs_approval" else 0
-        print(json.dumps({"ok": True, "task_id": args.task_id, "status": "running", "worker_pid": watcher_pid, "chat_switch": chat_switch_detail, "helper": res}, ensure_ascii=False, indent=2))
-        return 0
-
-    return _wait_for_completion(
-        state_dir=state_dir,
-        task_id=args.task_id,
-        record=updated,
-        result_path=result_path,
-        mode=str(updated.get("mode", "file")),
-        timeout_min=args.timeout,
-        poll_sec=args.poll_interval,
-        max_nudge=args.max_nudge,
-        emit_stdout=True,
+    return _finalize_task_execution(
+        state_dir,
+        args.task_id,
+        updated,
+        result_path,
+        args,
+        res,
         worker_token=worker_token,
+        extra_fields={"chat_switch": chat_switch_detail},
     )
 
 
